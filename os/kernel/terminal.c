@@ -268,6 +268,7 @@ void terminal_app(void *arg)
         kfree(t);
         return;
     }
+    window_set_icon(t->window, ICON_TERMINAL);
     window_set_resizable(t->window, COLS_MIN * FONT_W + 2 * PADDING,
                          ROWS_MIN * FONT_H + 2 * PADDING);
     /*

@@ -2,7 +2,8 @@
  * Dauerhafter Speicher: der USB-Stick, von dem HelloOS gestartet wurde.
  *
  * Eigene Dateien liegen dort im Ordner DATEIEN (auch von Windows aus zu
- * sehen), Einstellungen von HelloOS im Ordner HELLOOS. Jeder Zugriff hängt
+ * sehen), Gelöschtes im Ordner PAPIERKORB, Einstellungen von HelloOS im
+ * Ordner HELLOOS. Jeder Zugriff hängt
  * das Dateisystem frisch ein und wieder aus - der Stick darf also jederzeit
  * abgezogen werden, ohne dass etwas Halbgeschriebenes zurückbleibt.
  */
@@ -12,6 +13,7 @@
 #include <stddef.h>
 
 #define STORAGE_FILES    "DATEIEN"
+#define STORAGE_TRASH    "PAPIERKORB"
 #define STORAGE_SETTINGS "HELLOOS"
 
 /* Wartet im Hintergrund auf den Stick und lädt dann die eigenen Dateien. */
@@ -23,6 +25,8 @@ bool storage_available(void);
 bool storage_save(const char *folder, const char *name, const void *data,
                   size_t size);
 bool storage_remove(const char *folder, const char *name);
+/* Liegt dort schon etwas unter diesem Namen? (ohne Datenträger: false) */
+bool storage_exists(const char *folder, const char *name);
 /* Liest eine Datei in einen neuen Puffer (kfree); max begrenzt die Größe. */
 bool storage_load(const char *folder, const char *name, size_t max, char **data,
                   size_t *size);

@@ -199,6 +199,23 @@ bool storage_remove(const char *folder, const char *name)
     return ok;
 }
 
+bool storage_exists(const char *folder, const char *name)
+{
+    fat_t fs;
+    fat_file_t dir, file;
+    bool found = false;
+
+    storage_lock();
+    available = storage_mount_home(&fs);
+    if (available) {
+        found = open_folder(&fs, folder, false, &dir) &&
+                fat_lookup(&fs, dir.first_cluster, name, &file);
+        fat_unmount(&fs);
+    }
+    storage_unlock();
+    return found;
+}
+
 bool storage_load(const char *folder, const char *name, size_t max, char **data,
                   size_t *size)
 {
@@ -270,12 +287,14 @@ typedef struct loaded {
     struct loaded *next;
     char *data;
     size_t size;
+    bool trashed;
     char name[FAT_NAME_MAX];
 } loaded_t;
 
 typedef struct {
     fat_t *fs;
     loaded_t *first;
+    bool trashed;                       /* gerade wird der Papierkorb gelesen */
     int skipped;
 } load_t;
 
@@ -290,6 +309,7 @@ static bool load_visit(void *ctx, const char *name, const fat_file_t *file)
     if (data && fat_read(l->fs, file, data)) {
         item->data = data;
         item->size = file->size;
+        item->trashed = l->trashed;
         strlcpy(item->name, name, sizeof(item->name));
         item->next = l->first;
         l->first = item;
@@ -308,7 +328,7 @@ static void storage_task(void *arg)
     for (;;) {
         fat_t fs;
         fat_file_t dir;
-        load_t l = { &fs, NULL, 0 };
+        load_t l = { .fs = &fs };
 
         storage_lock();
         bool found = storage_mount_home(&fs);
@@ -316,16 +336,30 @@ static void storage_task(void *arg)
             available = true;
             if (open_folder(&fs, STORAGE_FILES, false, &dir))
                 fat_list(&fs, dir.first_cluster, load_visit, &l);
+            l.trashed = true;
+            if (open_folder(&fs, STORAGE_TRASH, false, &dir))
+                fat_list(&fs, dir.first_cluster, load_visit, &l);
             fat_unmount(&fs);
         }
         storage_unlock();
 
         if (found) {
             int loaded = 0;
+
+            /* Die Liste steht verkehrt herum, der Papierkorb also vorn. Wird der
+             * Platz knapp, sollen die eigenen Dateien ihn bekommen: umdrehen. */
+            loaded_t *turned = NULL;
+            while (l.first) {
+                loaded_t *next = l.first->next;
+                l.first->next = turned;
+                turned = l.first;
+                l.first = next;
+            }
+            l.first = turned;
             for (loaded_t *item = l.first; item; ) {
                 loaded_t *next = item->next;
-                if (fs_adopt(item->name, item->data, item->size) == FS_OK) {
-                    loaded++;
+                if (fs_adopt(item->name, item->data, item->size, item->trashed) == FS_OK) {
+                    loaded += !item->trashed;
                 } else {
                     kfree(item->data);
                     l.skipped++;

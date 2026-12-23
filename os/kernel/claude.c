@@ -210,7 +210,7 @@ static void append_system_prompt(strbuf_t *sb)
         "\nGut zu wissen: Die eigenen Dateien des Benutzers bilden eine flache Liste "
         "ohne Verzeichnisse; sie werden auf dem Datenträger gesichert, von dem HelloOS "
         "gestartet wurde (\"ls\" zeigt, ob das geklappt hat). Mit \"start\" öffnest du "
-        "Fenster-Programme (terminal, monitor, malen, info, editor, transfer, browser); "
+        "Fenster-Programme (terminal, monitor, malen, info, editor, transfer, browser, dateien); "
         "\"edit <datei>\" öffnet eine Datei im Editor, \"browse <adresse>\" eine "
         "Webseite im Browser-Fenster (einfacher Browser ohne JavaScript). Dateien mit einem Server austauschen "
         "(SFTP) kann nur der Benutzer selbst: im Fenster \"transfer\" oder mit dem "

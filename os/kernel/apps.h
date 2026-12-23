@@ -11,6 +11,8 @@ void claude_app(void *arg);             /* Gespräch mit Claude */
 void browser_app(void *arg);            /* einfacher Browser; arg: Adresse (kmalloc) oder NULL */
 void transfer_app(void *arg);           /* Dateien per SFTP übertragen */
 void diagnose_app(void *arg);           /* Startprotokoll; arg != NULL: von selbst geöffnet */
+void explorer_app(void *arg);           /* Dateien; arg: "papierkorb" (kmalloc) oder NULL */
+void viewer_app(void *arg);             /* Bildanzeige; arg: Dateiname (kmalloc) */
 void editor_app(void *arg);             /* Texteditor; arg: Dateiname (kmalloc) oder NULL */
 
 /* Rechner ausschalten bzw. neu starten - kehren nicht zurück. */

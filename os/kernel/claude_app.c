@@ -332,8 +332,10 @@ void claude_app(void *arg)
     app->width = START_WIDTH;
     app->height = START_HEIGHT;
     app->window = window_create("Claude", WIDTH, HEIGHT);
-    if (app->window)
+    if (app->window) {
+        window_set_icon(app->window, ICON_CLAUDE);
         window_set_resizable(app->window, 420, 260);
+    }
     app->chat = claude_chat_new();
     if (!app->window || !app->chat) {
         if (app->window)

@@ -1,3 +1,12 @@
+HelloOS 0.28
+- Der Desktop hat jetzt Symbole: Dateien, Papierkorb, Browser, Texteditor, Malen, Claude, Terminal. Doppelklick öffnet sie, ein Rechtsklick auf den Desktop zeigt ein Menü.
+- Neues Programm "Dateien" (F9): alle eigenen Dateien als Liste zum Sortieren - öffnen, anlegen, umbenennen, kopieren, löschen, mit Rechtsklick-Menü und den gewohnten Tasten (F2, Entf, Strg+C, Strg+V).
+- Papierkorb: Was du in "Dateien" löschst, landet erst dort und lässt sich zurückholen, auch nach einem Neustart. Endgültig weg ist es erst nach "Papierkorb leeren". Im Terminal: papierkorb und ren (umbenennen); rm löscht weiterhin sofort.
+- Bilder ansehen: Ein Doppelklick auf eine Bilddatei (PNG, JPEG, GIF) zeigt sie im eigenen Fenster, mit den Pfeiltasten geht es zum nächsten.
+- Fenster lassen sich minimieren, an allen Kanten und Ecken in der Größe ziehen und an den Bildschirmrand schieben: links oder rechts füllen sie die halbe Fläche, oben die ganze. Mit der Windows-Taste: +D zeigt den Desktop, +E die Dateien, +Pfeiltasten ordnen das Fenster an.
+- Geändert: Beim Start öffnet sich kein Terminal mehr von selbst (Symbol auf dem Desktop oder F1), und die Uhr in der Taskleiste zeigt keine Sekunden mehr, dafür das Datum.
+- Noch nicht möglich: Unterordner, mehrere Dateien zugleich markieren, Dateien mit der Maus in andere Fenster ziehen, Kopieren und Einfügen im Texteditor. Windows-Programme laufen nicht.
+
 HelloOS 0.27
 - Browser: Die Maus zählt. Menüs klappen auf, wenn der Zeiger darüber steht, Links und Schaltflächen reagieren beim Überfahren, und die Statuszeile zeigt, wohin ein Link führt. Skripte erfahren, worüber der Zeiger steht.
 - Browser: Was eine Seite ans Fenster hängt, bleibt dort - Kopfleisten und Tabellenköpfe beim Rollen oben, Hinweise am unteren Rand, "nach oben"-Knöpfe. Halbdurchsichtige Flächen scheinen durch.
@@ -9,14 +18,3 @@ HelloOS 0.26
 - Browser: Wikipedia und ähnliche Seiten starten ihre Skripte jetzt wirklich (bisher gaben sie nach einer Eignungsprobe auf). Mit eingeschaltetem JavaScript steht bei Wikipedia das Inhaltsverzeichnis links und lässt sich einklappen.
 - Browser: Viele Seiten sehen richtiger aus - Regeln für "das erste", "jedes zweite", "das danach", "alle außer" gelten jetzt, Knöpfe zeigen ihren echten Inhalt, und nach dem Vergrößern des Fensters ordnet sich die Seite neu an.
 - Noch nicht möglich: Menüs unter dem Mauszeiger, Bereiche zum Rollen innerhalb einer Seite, Schatten, Bewegung, Schriften der Seite; Zeichenflächen, Video und Ton; Tabs. JavaScript bleibt ausgeliefert ausgeschaltet.
-
-HelloOS 0.25
-- Browser: Hintergrundbilder und Farbverläufe. Fotos hinter einem Abschnitt, gekachelte Muster, kleine Symbole aus einer Sammelgrafik und Verläufe (von oben nach unten oder von links nach rechts) erscheinen jetzt. Bilder behalten ihre durchsichtigen Stellen - ein Logo auf farbigem Grund hat keinen hellen Kasten mehr um sich.
-- Browser: Zusätze vor und nach Elementen (::before, ::after) - Anführungszeichen, Haken statt Listenpunkten, Markierungen an Links, Zierlinien.
-- Browser: Was aus einem Kasten herausragen würde, wird abgeschnitten, wenn die Seite es so will (overflow: hidden) - Karten mit fester Höhe, zu lange Zeilen.
-- Noch nicht möglich: Schatten, Bewegung, Schriften der Seite (auch Symbolschriften), Bereiche zum Rollen innerhalb einer Seite; Zeichenflächen, Video und Ton; Tabs. JavaScript bleibt ausgeliefert ausgeschaltet.
-
-HelloOS 0.24
-- Browser: Seiten sehen jetzt aus, wie sie gestaltet sind. Ein neuer Seitenaufbau setzt jedes Element als Kasten mit Abstand, Rahmen (auch runde Ecken) und Hintergrund; Kästen stehen untereinander, nebeneinander, im Raster oder frei platziert, Tabellen haben Linien, Knöpfe ihre Farben. Wikipedia, die WordPress-Verwaltung und viele andere Seiten sehen damit aus wie in den großen Browsern.
-- Strg+E schaltet auf die bisherige einfache Darstellung (nur Text, Links, Bilder, Formulare) - falls eine Seite mit ihrer Gestaltung nicht zu lesen ist. Noch einmal Strg+E schaltet zurück.
-- Noch nicht möglich: Hintergrundbilder und Farbverläufe, Schatten, Bewegung, Schriften der Seite, Bereiche zum Rollen innerhalb einer Seite; Zeichenflächen, Video und Ton; Tabs. JavaScript bleibt ausgeliefert ausgeschaltet.

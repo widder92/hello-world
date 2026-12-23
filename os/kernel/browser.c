@@ -4165,6 +4165,7 @@ void browser_app(void *arg)
         b->window = window_create("Browser", WIDTH, HEIGHT);
     }
     if (b && b->window) {
+        window_set_icon(b->window, ICON_BROWSER);
         window_set_resizable(b->window, 480, 300);
         window_track_pointer(b->window);        /* für Menüs unter dem Mauszeiger und das Ziel von Links */
     }

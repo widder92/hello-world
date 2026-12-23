@@ -118,6 +118,8 @@ void keyboard_init(void)
 /* --- Vom Scancode zum Zeichen ------------------------------------------------- */
 
 static bool shift, ctrl, alt, altgr, caps_lock;
+static bool super;                      /* Windows-Taste ist gedrückt ... */
+static bool super_alone;                /* ... und bisher keine andere dazu */
 
 static bool is_letter(uint8_t c)
 {
@@ -126,13 +128,39 @@ static bool is_letter(uint8_t c)
 
 static int modifiers(void)
 {
-    return (shift ? MOD_SHIFT : 0) | (ctrl ? MOD_CTRL : 0) | (alt ? MOD_ALT : 0);
+    return (shift ? MOD_SHIFT : 0) | (ctrl ? MOD_CTRL : 0) | (alt ? MOD_ALT : 0) |
+           (super ? MOD_SUPER : 0);
+}
+
+/*
+ * Die Windows-Taste öffnet das Startmenü erst beim Loslassen und nur, wenn
+ * sie allein gedrückt wurde - sonst gehört sie zu einem Tastenkürzel.
+ */
+static void handle_super(bool released)
+{
+    if (!released) {
+        if (!super)                     /* die Tastenwiederholung zählt nicht */
+            super_alone = true;
+        super = true;
+        return;
+    }
+    super = false;
+    if (super_alone)
+        gui_post_key(KEY_SUPER, modifiers());
+    super_alone = false;
 }
 
 void keyboard_handle_scancode(uint8_t scancode, bool extended, bool released)
 {
     /* Wann genau jemand eine Taste drückt, ist schwer vorherzusagen. */
     random_stir(&scancode, 1);
+
+    if (extended && (scancode == 0x5B || scancode == 0x5C)) {
+        handle_super(released);
+        return;
+    }
+    if (!released)
+        super_alone = false;
 
     if (extended) {
         int key = 0;
@@ -150,8 +178,6 @@ void keyboard_handle_scancode(uint8_t scancode, bool extended, bool released)
         case 0x53: key = KEY_DELETE; break;
         case 0x1C: key = '\n'; break;                   /* Enter am Ziffernblock */
         case 0x35: key = '/'; break;
-        case 0x5B:
-        case 0x5C: key = KEY_SUPER; break;              /* Windows-Tasten */
         default: return;
         }
         if (!released)

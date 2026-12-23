@@ -37,6 +37,7 @@ void monitor_app(void *arg)
     window_t *win = window_create("Systemmonitor", WIDTH, HEIGHT);
     if (!win)
         return;
+    window_set_icon(win, ICON_MONITOR);
     surface_t *s = window_surface(win);
 
     task_info_t before[MAX_TASKS], now[MAX_TASKS];

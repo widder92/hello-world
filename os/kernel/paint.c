@@ -71,6 +71,7 @@ void paint_app(void *arg)
     window_t *win = window_create("Malen", WIDTH, HEIGHT);
     if (!win)
         return;
+    window_set_icon(win, ICON_PAINT);
     surface_t *s = window_surface(win);
 
     const rect_t canvas = rect_make(0, TOOLBAR_H, WIDTH, HEIGHT - TOOLBAR_H);

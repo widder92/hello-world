@@ -65,7 +65,7 @@ expect "Multitasking gestartet" 30
 expect "helloos> " 30
 
 printf 'info\nmem\ndate\n' >&3
-expect "HelloOS 0.27 (x86-64, UEFI"
+expect "HelloOS 0.28 (x86-64, UEFI"
 expect "Speicherkarte der Firmware"
 
 printf 'write test.txt Hallo Welt\nappend test.txt Zeile zwei\ncat test.txt\nls\n' >&3
@@ -85,8 +85,14 @@ BURN_PID="$(grep heizung "$LOG" | tail -1 | awk '{print $1}')"
 printf 'kill %s\n' "$BURN_PID" >&3
 expect "Task $BURN_PID beendet"
 
-printf 'rm test.txt\nls\nuptime\n' >&3
-expect "^1 Datei(en)"
+# Umbenennen und Papierkorb: Was darin liegt, zählt nicht mehr zu den Dateien
+printf 'ren test.txt probe.txt\npapierkorb hinein probe.txt\npapierkorb\nls\n' >&3
+expect "22 Bytes  probe.txt"
+expect "1 Datei(en) im Papierkorb"
+expect "^1 Datei(en),"
+printf 'papierkorb zurück probe.txt\nrm probe.txt\ncat probe.txt\nuptime\n' >&3
+expect "probe.txt ist wieder da"
+expect "Datei nicht gefunden: probe.txt"
 expect "Laufzeit: 00:0"
 
 # Datenträger und Netzwerk
@@ -112,6 +118,8 @@ expect "Es ist kein API-Schlüssel hinterlegt"
 expect "Dateien: 0 vom USB-Stick geladen" 30
 printf 'write bleibt.txt dauerhaft gespeichert\nls\n' >&3
 expect "2 Datei(en), gesichert auf dem Datenträger"
+printf 'write weg.txt doch noch gebraucht\npapierkorb hinein weg.txt\n' >&3
+expect "weg.txt liegt im Papierkorb"
 
 printf 'shutdown\n' >&3
 expect "System wird heruntergefahren"
@@ -122,13 +130,14 @@ else
     failed=1
 fi
 
-# ... und sind nach einem Neustart wieder da.
+# ... und sind nach einem Neustart wieder da, auch der Papierkorb.
 echo "Starte HelloOS ein zweites Mal ..."
 exec 3>&-
 start_qemu "$@"
 expect "Dateien: 1 vom USB-Stick geladen" 120
-printf 'cat bleibt.txt\nshutdown\n' >&3
+printf 'cat bleibt.txt\npapierkorb zurück weg.txt\ncat weg.txt\nshutdown\n' >&3
 expect "^dauerhaft gespeichert"
+expect "^doch noch gebraucht"
 expect "System wird heruntergefahren"
 wait "$QEMU_PID"
 

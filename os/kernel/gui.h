@@ -9,6 +9,7 @@
 #pragma once
 
 #include "gfx.h"
+#include "icons.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -22,12 +23,15 @@ typedef enum {
     EV_CLOSE,                           /* Schließen-Knopf angeklickt */
     EV_RESIZE,                          /* neue Größe gewünscht: x = Breite, y = Höhe */
     EV_SCROLL,                          /* Mausrad: y = Schritte, positiv = nach oben */
+    EV_CONTEXT,                         /* rechte Maustaste: x, y wie bei EV_MOUSE_DOWN */
+    EV_MENU,                            /* aus window_show_menu() gewählt: key = Nummer */
 } event_type_t;
 
 typedef struct {
     event_type_t type;
     int key, mods;
     int x, y, buttons;
+    int clicks;                         /* EV_MOUSE_DOWN: 2 beim Doppelklick, sonst 1 */
 } event_t;
 
 typedef struct window window_t;
@@ -84,12 +88,13 @@ void window_destroy(window_t *win);
 void window_keep(window_t *win);
 
 /*
- * Größe ändern: Nach window_set_resizable() kann der Benutzer das Fenster am
- * Griff unten rechts ziehen oder maximieren. Die Anwendung bekommt dann
+ * Größe ändern: Nach window_set_resizable() kann der Benutzer das Fenster an
+ * den Kanten ziehen oder maximieren. Die Anwendung bekommt dann
  * EV_RESIZE und antwortet mit window_resize(): Das legt die neue Fläche an
  * (leer - der Inhalt ist neu zu zeichnen) und liefert sie, oder NULL, wenn es
  * nicht geht. Ohne diese Antwort bleibt alles beim Alten.
  */
+/* (Dasselbe gilt für das Andocken an den Bildschirmrand.) */
 void window_set_resizable(window_t *win, int min_width, int min_height);
 surface_t *window_resize(window_t *win, int width, int height);
 
@@ -100,6 +105,30 @@ surface_t *window_resize(window_t *win, int width, int height);
  * außerhalb). Ohne das kommen Bewegungen nur bei gedrückter Taste an.
  */
 void window_track_pointer(window_t *win);
+
+/* Beschriftung und Symbol in Titelleiste und Taskleiste */
+void window_set_title(window_t *win, const char *title);
+void window_set_icon(window_t *win, icon_t icon);
+
+/*
+ * Funktionstasten starten normalerweise Programme. Eine hier genannte
+ * (KEY_F1 ...) bekommt stattdessen das Fenster, solange es vorn liegt.
+ */
+void window_own_key(window_t *win, int key);
+
+/*
+ * Öffnet ein Menü an der Stelle (x, y) des Inhalts, etwa nach EV_CONTEXT.
+ * Wählt der Benutzer etwas, kommt EV_MENU mit der Nummer (id) des Eintrags;
+ * schließt er das Menü, kommt nichts. label NULL ergibt eine Trennlinie.
+ */
+typedef struct {
+    const char *label;
+    const char *hint;                   /* Tastenkürzel am rechten Rand oder NULL */
+    int id;
+    bool disabled;
+} menu_item_t;
+#define MENU_ITEMS_MAX 14
+void window_show_menu(window_t *win, int x, int y, const menu_item_t *items, int count);
 
 /* Meldet einen geänderten Bereich des Inhalts (Koordinaten im Fenster). */
 void window_invalidate(window_t *win, int x, int y, int w, int h);

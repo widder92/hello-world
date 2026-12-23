@@ -388,7 +388,7 @@ static void cmd_start(shell_t *sh, char *args)
         kprintf("Es gibt keinen Bildschirm.\n");
     else if (!gui_launch(app))
         kprintf("Aufruf: start terminal | monitor | malen | info | claude | editor |\n"
-                "              transfer | browser | aus\n");
+                "              transfer | browser | dateien | bilder | aus\n");
 }
 
 static void cmd_browse(shell_t *sh, char *args)
@@ -1299,6 +1299,62 @@ static void cmd_rm(shell_t *sh, char *args)
         kprintf("Datei nicht gefunden: %s\n", name);
 }
 
+static void cmd_ren(shell_t *sh, char *args)
+{
+    (void)sh;
+    char *name = next_token(&args);
+    char *to = next_token(&args);
+    if (!*name || !*to) {
+        kprintf("Aufruf: ren <datei> <neuer name>\n");
+        return;
+    }
+    int err = fs_rename(name, to);
+    if (err != FS_OK) {
+        kprintf("Umbenennen geht nicht: %s\n", fs_error_text(err));
+        return;
+    }
+    kprintf("%s heißt jetzt %s.\n", name, to);
+    warn_if_unsaved(to);
+}
+
+static void cmd_trash(shell_t *sh, char *args)
+{
+    (void)sh;
+    char *what = next_token(&args);
+    char *name = next_token(&args);
+    if (!*what) {
+        int count = 0;
+        for (int i = 0; i < FS_MAX_FILES; i++) {
+            const file_t *f = fs_trash_entry(i);
+            if (!f)
+                continue;
+            kprintf("%8u Bytes  %s\n", (uint32_t)f->size, f->name);
+            count++;
+        }
+        kprintf("%d Datei(en) im Papierkorb\n", count);
+    } else if (strcmp(what, "leeren") == 0) {
+        kprintf("%d Datei(en) endgültig gelöscht.\n", fs_empty_trash());
+    } else if (*name && strcmp(what, "hinein") == 0) {
+        int err = fs_trash(name);
+        if (err == FS_OK)
+            kprintf("%s liegt im Papierkorb.\n", name);
+        else
+            kprintf("Das geht nicht: %s\n", fs_error_text(err));
+    } else if (*name && strcmp(what, "zurück") == 0) {
+        char restored[FS_NAME_MAX];
+        int err = fs_restore(name, restored);
+        if (err == FS_OK)
+            kprintf("%s ist wieder da.\n", restored);
+        else
+            kprintf("Das geht nicht: %s\n", fs_error_text(err));
+    } else {
+        kprintf("Aufruf: papierkorb                    zeigt, was darin liegt\n"
+                "        papierkorb hinein <datei>     legt eine Datei hinein\n"
+                "        papierkorb zurück <datei>     holt sie wieder heraus\n"
+                "        papierkorb leeren             löscht alles darin endgültig\n");
+    }
+}
+
 static void cmd_keymap(shell_t *sh, char *args)
 {
     (void)sh;
@@ -1418,7 +1474,9 @@ static const struct command commands[] = {
     { "edit",     "edit [datei]",        "Datei im Texteditor öffnen", cmd_edit },
     { "write",    "write <datei> <text>", "Datei (über)schreiben", cmd_write },
     { "append",   "append <datei> <text>", "Zeile an Datei anhängen", cmd_append },
-    { "rm",       "rm <datei>",          "Datei löschen", cmd_rm },
+    { "rm",       "rm <datei>",          "Datei endgültig löschen", cmd_rm },
+    { "ren",      "ren <datei> <neu>",   "Datei umbenennen", cmd_ren },
+    { "papierkorb", "papierkorb [hinein|zurück <datei>|leeren]", "Gelöschtes zeigen, zurückholen", cmd_trash },
     { "sha256",   "sha256 <datei>",      "Prüfsumme einer Datei", cmd_sha256 },
     { "echo",     "echo <text>",         "Text ausgeben", cmd_echo },
     { "sound",    "sound [0-100|aus|test]", "Lautstärke und Systemklänge", cmd_sound },
@@ -1469,8 +1527,8 @@ shell_risk_t shell_command_risk(const char *line)
      * ping, dns, web und get stehen bewusst nicht in der Liste: Was Claude
      * gelesen hat, soll nicht ohne Rückfrage an fremde Rechner gehen können.
      */
-    /* Ohne Angaben zeigen diese beiden nur an; mit Angaben ändern sie etwas. */
-    static const char *const safe_without_arguments[] = { "net", "keymap", NULL };
+    /* Ohne Angaben zeigen diese nur an; mit Angaben ändern sie etwas. */
+    static const char *const safe_without_arguments[] = { "net", "keymap", "papierkorb", NULL };
     /* sftp fragt nach Passwort und Befehlen - das geht nur mit einem Menschen. */
     static const char *const forbidden[] = { "panic", "claude", "sftp", NULL };
 

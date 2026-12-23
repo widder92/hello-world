@@ -47,6 +47,7 @@ void about_app(void *arg)
     window_t *win = window_create("Über HelloOS", ABOUT_W, ABOUT_H);
     if (!win)
         return;
+    window_set_icon(win, ICON_INFO);
     surface_t *s = window_surface(win);
 
     char line[80], cpu[49];
@@ -155,6 +156,7 @@ void power_app(void *arg)
     window_t *win = window_create("Ausschalten", POWER_W, POWER_H);
     if (!win)
         return;
+    window_set_icon(win, ICON_POWER);
     surface_t *s = window_surface(win);
 
     const rect_t shutdown = rect_make(20, 76, 148, 32);
@@ -254,6 +256,7 @@ void update_app(void *arg)
         open = false;
         return;
     }
+    window_set_icon(win, ICON_UPDATE);
     surface_t *s = window_surface(win);
     const rect_t primary = rect_make(20, UPDATE_H - 52, 172, 32);
     const rect_t secondary = rect_make(204, UPDATE_H - 52, 100, 32);

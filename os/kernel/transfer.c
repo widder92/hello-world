@@ -984,6 +984,7 @@ void transfer_app(void *arg)
         kfree(app);
         return;
     }
+    window_set_icon(app->window, ICON_TRANSFER);
     /* Kleiner als zu Beginn passt die Kopfzeile nicht mehr hinein. */
     window_set_resizable(app->window, START_WIDTH, 300);
     load_settings(app);

@@ -1,13 +1,14 @@
 # HelloOS
 
 Ein kleines, von Grund auf selbst geschriebenes Betriebssystem für PCs mit
-64-Bit-Prozessor (x86-64) und UEFI – mit grafischer Oberfläche samt Startmenü,
+64-Bit-Prozessor (x86-64) und UEFI – mit einem Desktop, der sich wie Windows
+bedient (Symbole, Startmenü, Dateimanager, Papierkorb),
 Netzwerk, einem eigenen Browser (mit eigener JavaScript-Maschine), Texteditor,
 verschlüsselter Dateiübertragung (SFTP), signierten Updates und eingebautem
-Claude. Kein Linux, kein GRUB, keine fremde Bibliothek: rund 69 000 Zeilen C
+Claude. Kein Linux, kein GRUB, keine fremde Bibliothek: rund 72 000 Zeilen C
 und etwas Assembler.
 
-![HelloOS mit Terminal, Systemmonitor und Malprogramm](docs/screenshot.png)
+![Der Desktop mit Symbolen, dem Programm „Dateien" und der Bildanzeige](docs/screenshot.png)
 
 ## Was es kann
 
@@ -15,12 +16,15 @@ und etwas Assembler.
   einzige Datei (`BOOTX64.EFI`), die die Firmware direkt lädt
 - **64-Bit-Kernel** mit eigenen Seitentabellen, Interrupt-Behandlung,
   Speicherverwaltung und präemptivem Multitasking
-- **Grafische Oberfläche**: Fenster zum Verschieben, Vergrößern und
-  Maximieren, Taskleiste mit Startmenü,
-  Mauszeiger, geglättete Schrift – gezeichnet direkt in den Bildspeicher der
-  Grafikkarte
-- **Programme**: Browser, Terminal mit Shell (mehrere gleichzeitig), Texteditor,
-  Dateiübertragung, Systemmonitor, Malprogramm, Info- und Ausschalten-Dialog
+- **Grafische Oberfläche**: Desktop mit Symbolen, Taskleiste mit Startmenü,
+  Menüs per Rechtsklick; Fenster zum Verschieben, Minimieren, Maximieren, zum
+  Ziehen an allen Kanten und zum Andocken am Bildschirmrand; geglättete
+  Schrift – gezeichnet direkt in den Bildspeicher der Grafikkarte
+- **Dateien verwalten**: ein Dateimanager zum Öffnen, Anlegen, Umbenennen,
+  Kopieren und Löschen, mit Papierkorb
+- **Programme**: Dateien, Browser, Terminal mit Shell (mehrere gleichzeitig),
+  Texteditor, Bildanzeige, Dateiübertragung, Systemmonitor, Malprogramm, Info-
+  und Ausschalten-Dialog
 - **Browser**: zeigt Webseiten in echter Schrift mit Überschriften, Links,
   Formularen und Bildern (PNG, JPEG, GIF), wertet die Stylesheets der Seite
   aus (Farben, Hintergründe, Schriftgrößen, Ausrichtung, Ausgeblendetes,
@@ -53,7 +57,7 @@ und etwas Assembler.
   dem Datenträger, von dem es gestartet wurde
 - **Ton**: Klänge beim Start, beim Herunterfahren, bei Rückfragen und Fehlern
   über Intel HD Audio, mit Lautstärkeknopf in der Taskleiste
-- 35 Shell-Befehle
+- 37 Shell-Befehle
 - **Serielle Konsole** mit eigener Shell – praktisch für Tests ohne Bildschirm
 
 ![Netzwerk: eine Webseite über HTTPS im Terminal](docs/screenshot-netz.png)
@@ -255,17 +259,25 @@ Was dabei zu beachten ist:
 
 ![Das Startmenü, dahinter der Browser](docs/screenshot-start.png)
 
+Nach dem Start liegt der Desktop da; ein Terminal öffnet sich (seit 0.28)
+nicht mehr von selbst. (Die Bilder weiter unten stammen teils aus älteren
+Fassungen und zeigen noch deren Fensterrahmen.)
+
 | Aktion | Maus | Tastatur |
 | --- | --- | --- |
 | Startmenü öffnen | „Start" unten links | Windows-Taste oder Strg+Esc, dann Pfeiltasten und Enter |
-| Programm starten | im Startmenü anklicken | F1 Terminal, F2 Monitor, F3 Malen, F4 Info, F5 Claude, F6 Editor, F7 Transfer, F8 Browser |
+| Programm starten | Doppelklick auf ein Symbol oder im Startmenü anklicken | F1 Terminal, F2 Monitor, F3 Malen, F4 Info, F5 Claude, F6 Editor, F7 Transfer, F8 Browser, F9 Dateien (auch Windows+E); auf dem Desktop: Pfeiltasten und Enter |
 | Fenster wechseln | Fenster oder dessen Knopf in der Taskleiste anklicken | Alt+Tab |
 | Fenster verschieben | an der Titelleiste ziehen | – |
-| Fenstergröße ändern | am Griff in der rechten unteren Ecke ziehen | – |
-| Fenster maximieren / zurück | Knopf mit dem Rechteck neben dem ✕ | Alt+F10 |
+| Fenstergröße ändern | an einer Kante oder Ecke ziehen | – |
+| Fenster minimieren / zurückholen | Strich in der Titelleiste oder Klick auf den Knopf des aktiven Fensters in der Taskleiste / Knopf in der Taskleiste | Windows+Pfeil runter |
+| Fenster maximieren / zurück | Knopf mit dem Rechteck, Doppelklick auf die Titelleiste oder das Fenster an den oberen Rand ziehen | Alt+F10, Windows+Pfeil hoch / runter |
+| Fenster auf die halbe Fläche | an den linken oder rechten Rand ziehen (eine Vorschau zeigt den Platz) | Windows+Pfeil links / rechts |
+| Alle Fenster weg, Desktop zeigen | schmaler Streifen ganz rechts in der Taskleiste; noch ein Klick holt sie zurück | Windows+D |
 | Fenster schließen | ✕ in der Titelleiste | Alt+F4 |
+| Menü zu einer Sache | Rechtsklick auf Desktop, Titelleiste, Knopf in der Taskleiste oder Datei | – |
 | Lautstärke | Knopf „Ton" in der Taskleiste: jeder Klick eine Stufe leiser, zuletzt aus | `sound 50`, `sound aus` im Terminal |
-| Ausschalten / Neustart | „Aus" rechts in der Taskleiste | `shutdown` bzw. `reboot` im Terminal |
+| Ausschalten / Neustart | roter Knopf rechts in der Taskleiste oder „Ausschalten" im Startmenü | `shutdown` bzw. `reboot` im Terminal |
 
 ### Befehle im Terminal
 
@@ -279,7 +291,7 @@ Was dabei zu beachten ist:
 | `spawn counter [n]` | Hintergrund-Task, der im Sekundentakt bis *n* zählt |
 | `spawn burn` | Hintergrund-Task, der pausenlos rechnet (zeigt die Präemption) |
 | `kill <pid>` | Task beenden |
-| `start <programm>` | `terminal`, `monitor`, `malen`, `info`, `claude`, `editor`, `transfer`, `browser` oder `aus` öffnen |
+| `start <programm>` | `terminal`, `monitor`, `malen`, `info`, `claude`, `editor`, `transfer`, `browser`, `dateien`, `bilder` oder `aus` öffnen |
 | `net` | Netzwerkkarte, Adressen, Paketzähler; `net dns <adresse>` setzt den DNS-Server |
 | `ping <ziel>` | prüft, ob ein Rechner antwortet |
 | `dns <name>` | löst einen Namen in eine IPv4-Adresse auf |
@@ -292,7 +304,9 @@ Was dabei zu beachten ist:
 | `claude <frage>` | mit Claude sprechen (siehe [Claude](#claude)) |
 | `disk` | zeigt alle Datenträger, ihre FAT32-Partitionen und wo HelloOS speichert |
 | `log [fenster]` | Startprotokoll: was die Treiber beim Start gemeldet haben (USB-Geräte, Netzwerk, Ton, Datenträger) |
-| `ls`, `cat <datei>`, `rm <datei>` | Dateien auflisten, anzeigen, löschen |
+| `ls`, `cat <datei>`, `rm <datei>` | Dateien auflisten, anzeigen, endgültig löschen |
+| `ren <datei> <neu>` | Datei umbenennen |
+| `papierkorb` | zeigt den Papierkorb; `papierkorb hinein <datei>`, `papierkorb zurück <datei>`, `papierkorb leeren` |
 | `edit [datei]` | Datei im Texteditor öffnen (oder neu anlegen) |
 | `sha256 <datei>` | Prüfsumme einer Datei |
 | `write <datei> <text>` | Datei (über)schreiben |
@@ -304,8 +318,8 @@ Was dabei zu beachten ist:
 | `panic` | löst absichtlich eine CPU-Ausnahme aus |
 | `reboot`, `shutdown` | Neustart, Herunterfahren |
 
-In der Größe ändern lassen sich Browser, Terminal, Texteditor,
-Dateiübertragung und Claude; Systemmonitor, Malprogramm und die Dialoge haben
+In der Größe ändern lassen sich Dateien, Bildanzeige, Browser, Terminal,
+Texteditor, Dateiübertragung und Claude; Systemmonitor, Malprogramm und die Dialoge haben
 eine feste Größe. Beim Ziehen zeigt ein Rahmen die künftige Größe – das
 Fenster folgt, sobald du loslässt.
 
@@ -753,6 +767,41 @@ dahin in Etappen.
 
 ## Eigene Dateien
 
+![Das Programm „Dateien" mit dem Menü zu einer Datei](docs/screenshot-dateien.png)
+
+### Das Programm „Dateien" und der Papierkorb
+
+Symbol auf dem Desktop, F9 oder Windows+E. Links wählst du zwischen „Eigene
+Dateien" und „Papierkorb", rechts steht die Liste; ein Klick auf „Name", „Art"
+oder „Größe" sortiert, ein zweiter dreht die Reihenfolge um. Im schmalen
+Fenster fehlt die Spalte „Art" zugunsten der Namen.
+
+| Aktion | Maus | Taste |
+| --- | --- | --- |
+| öffnen | Doppelklick | Enter |
+| neue Datei | „Neu" | Strg+N |
+| umbenennen | „Umbenennen" | F2 |
+| kopieren, einfügen | Rechtsklick; „Kopie anlegen" macht beides | Strg+C, Strg+V |
+| in den Papierkorb | „Löschen" | Entf |
+| endgültig löschen (mit Rückfrage) | im Papierkorb | Umschalt+Entf |
+| zwischen Dateien und Papierkorb wechseln | links anklicken | Tab |
+
+Ein Doppelklick öffnet Bilder (PNG, JPEG, GIF) in der Bildanzeige und Texte im
+Editor. Die Bildanzeige passt das Bild ins Fenster ein; Pfeiltasten, Mausrad
+oder die Knöpfe unten gehen zum nächsten.
+
+**Papierkorb:** Was du in „Dateien" löschst, liegt danach im Ordner
+`PAPIERKORB` auf dem Datenträger und übersteht auch einen Neustart. „Zurückholen"
+bringt es zurück; gibt es den Namen inzwischen wieder, bekommt es eine Nummer
+(`notiz-2.txt`). Der Inhalt zählt zu den 256 Dateien, die HelloOS höchstens
+verwaltet. Der Befehl `rm` und das Löschen in der Dateiübertragung gehen am
+Papierkorb vorbei.
+
+Mehrere Dateien auf einmal markieren, Unterordner und das Ziehen von Dateien
+mit der Maus gibt es noch nicht.
+
+### Wo die Dateien liegen
+
 Was du in HelloOS anlegst – mit `write`, dem Editor, `get` oder per
 Dateiübertragung –, liegt im Arbeitsspeicher und wird bei jeder Änderung
 sofort auf dem Datenträger gesichert, von dem HelloOS gestartet wurde – dem
@@ -784,7 +833,7 @@ Der Weg einer Änderung an einer Webseite: Datei vom Server holen, im Editor
 
 ### Dateiübertragung (SFTP)
 
-Knopf „Transfer" in der Taskleiste oder F7. Oben Server, Benutzer und Passwort
+Startmenü → „Dateien übertragen" oder F7. Oben Server, Benutzer und Passwort
 eintragen (den Port nur, wenn dein Anbieter einen anderen als 22 nennt), dann
 „Verbinden". Die Zugangsdaten für **SFTP** stehen bei deinem Webhoster meist
 unter „SSH-Zugang" oder „SFTP".
@@ -824,7 +873,7 @@ Was **nicht** geht:
 
 ![Der Texteditor mit einer HTML-Datei](docs/screenshot-editor.png)
 
-Knopf „Editor", F6 oder `edit <datei>` im Terminal. Ohne Dateinamen erscheint
+Symbol „Texteditor", F6 oder `edit <datei>` im Terminal. Ohne Dateinamen erscheint
 eine Liste zum Anklicken; ein neuer Name legt eine neue Datei an.
 
 | Taste | Wirkung |
@@ -897,8 +946,8 @@ Wichtig zu wissen:
 
 ![Das Claude-Fenster: Claude fragt nach, bevor ein Befehl etwas verändert](docs/screenshot-claude.png)
 
-Claude ist in HelloOS eingebaut – als Chatfenster (F5 oder der Knopf „Claude"
-in der Taskleiste) und als Befehl im Terminal (`claude wie viel speicher ist
+Claude ist in HelloOS eingebaut – als Chatfenster (F5 oder das Symbol „Claude"
+auf dem Desktop) und als Befehl im Terminal (`claude wie viel speicher ist
 frei?`). Claude beantwortet nicht nur Fragen, sondern kann über die Shell von
 HelloOS selbst nachsehen und Dinge erledigen: „Welche Tasks laufen gerade?",
 „Lade mir die Seite example.com", „Schreib meine Einkaufsliste in eine Datei".
@@ -928,8 +977,8 @@ Claude arbeitet mit denselben Befehlen wie du im Terminal, in drei Stufen:
 
 | Stufe | Befehle |
 | --- | --- |
-| ohne Rückfrage | nur Anzeigen: `info`, `mem`, `uptime`, `date`, `ps`, `ls`, `cat`, `sha256`, `disk`, `news`, `history`, `net` und `keymap` ohne Angaben, außerdem `echo` und `start` |
-| erst nach deiner Zustimmung | alles, was etwas verändert oder ins Netz geht: `write`, `append`, `rm`, `edit`, `kill`, `spawn`, `web`, `browse`, `get`, `ping`, `dns`, `update`, `reboot`, `shutdown`, … |
+| ohne Rückfrage | nur Anzeigen: `info`, `mem`, `uptime`, `date`, `ps`, `ls`, `cat`, `sha256`, `disk`, `news`, `history`, `net`, `keymap` und `papierkorb` ohne Angaben, außerdem `echo` und `start` |
+| erst nach deiner Zustimmung | alles, was etwas verändert oder ins Netz geht: `write`, `append`, `rm`, `ren`, `papierkorb` mit Angaben, `edit`, `kill`, `spawn`, `web`, `browse`, `get`, `ping`, `dns`, `update`, `reboot`, `shutdown`, … |
 | nie | `panic`, `claude` selbst und `sftp` – Verbindungen zu deinem Server baust nur du auf |
 
 Vor einer Rückfrage steht der vollständige Befehl im Verlauf; im Fenster
@@ -1107,7 +1156,7 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `kernel/nvme.c`, `kernel/ahci.c` | interne Datenträger: NVMe-SSDs und SATA-Platten |
 | `kernel/install.c` | Start-Assistent: Einrichten auf der internen Platte über die Firmware |
 | `kernel/block.c`, `kernel/fat.c` | Blockgeräte samt Schreibsperre für interne Platten, FAT32 |
-| `kernel/fs.c`, `kernel/storage.c` | eigene Dateien im Arbeitsspeicher; Sicherung auf dem HelloOS-Datenträger |
+| `kernel/fs.c`, `kernel/storage.c` | eigene Dateien und Papierkorb im Arbeitsspeicher; Sicherung auf dem HelloOS-Datenträger |
 | `kernel/e1000.c`, `kernel/igc.c` | Treiber für Intel-Netzwerkkarten: e1000-Familie; I225/I226 und Verwandte |
 | `kernel/net.c`, `kernel/tcp.c` | ARP, IPv4, ICMP, UDP, DHCP, DNS; TCP |
 | `kernel/crypto_*.c` | SHA-2, HMAC/HKDF, ChaCha20-Poly1305, AES-CTR, X25519, Ed25519, RSA, ECDSA, ECDH |
@@ -1126,7 +1175,9 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `kernel/update.c` | Selbstaktualisierung |
 | `kernel/gfx.c`, `kernel/font_data.c` | Zeichenfunktionen, Rasterschrift (Terminal, Editor, Eingabefelder) |
 | `kernel/truetype.c`, `kernel/font.c`, `fonts/` | TrueType-Renderer, Schriftverwaltung mit Zwischenspeicher, die eingebauten Schriftdateien (DejaVu Sans, Lizenz liegt bei) |
-| `kernel/gui.c` | Compositor, Fensterverwaltung, Taskleiste, Startmenü |
+| `kernel/gui.c` | Compositor, Fensterverwaltung, Desktop, Taskleiste, Startmenü, Kontextmenüs |
+| `kernel/icons.c` | die Symbole, aus Formen in jeder Größe gezeichnet |
+| `kernel/explorer.c`, `kernel/viewer.c`, `kernel/filetype.c` | Dateimanager, Bildanzeige; welche Datei mit welchem Programm aufgeht |
 | `kernel/terminal.c`, `kernel/shell.c` | Terminalfenster und Kommandozeile |
 | `kernel/editor.c`, `kernel/textedit.c`, `kernel/transfer.c` | Texteditor und sein Textfeld, Fenster zur Dateiübertragung |
 | `kernel/sound.c` | Ton: Treiber für Intel HD Audio, Mischer, errechnete Systemklänge |
@@ -1139,6 +1190,7 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `tools/smoke-test.sh` | automatischer Boot-Test in QEMU |
 | `tests/crypto_test.py` | Kryptografie gegen `hashlib` und `cryptography` prüfen |
 | `tests/web_test.c` | Web-Adressen und Seitenaufbau prüfen (Text, Tabellen, Kästen neben dem Text, Spalten und Raster, HTML5), auch mit beschädigten Seiten |
+| `tests/fs_test.c` | eigene Dateien prüfen: umbenennen, Papierkorb, freie Namen, voller oder widerspenstiger Datenträger; dazu zufällige Folgen von Aktionen |
 | `tests/block_test.c` | Schreibsperre für interne Platten prüfen |
 | `tests/heap_test.c` | Kernel-Heap prüfen: zufälliges Anfordern und Freigeben, Verkettungen, voller Speicher |
 | `tests/js_test.c`, `tests/js/*.js`, `tests/js_oracle.js` | JavaScript-Maschine prüfen (auch mit ständiger Speicherbereinigung und mit verstümmelten Skripten); die Erwartungen prüft Node.js gegen, wenn es installiert ist |
@@ -1166,7 +1218,8 @@ gehalten. Naheliegende nächste Schritte:
 - weitere Netzwerkkarten (Realtek), WLAN
 - User-Modus (Ring 3) mit Systemaufrufen und getrennten Adressräumen
 - Programme aus Dateien laden (ELF), mehrere Prozessorkerne
-- Symbole auf dem Desktop, ein Dateimanager, Fenster an den Kanten ziehen und minimieren
+- in „Dateien": mehrere Dateien zugleich markieren, Dateien mit der Maus ziehen
+- Einstellungen als Fenster (Hintergrundbild, Tastatur, Ton), Symbole auf dem Desktop verschieben
 - im Browser: Rollbereiche in der Seite (`overflow: auto`), Schatten, Durchsichtigkeit ganzer Elemente, Bewegung; WebP- und SVG-Bilder; Tabs
 - JavaScript: Zeichenflächen (Canvas); Ziehen mit der Maus; eine Schutzwand zwischen Skripten und System (dafür braucht es den User-Modus)
 - echte Schrift auch in Terminal, Editor und Eingabefeldern; Hinting für schärfere kleine Schrift

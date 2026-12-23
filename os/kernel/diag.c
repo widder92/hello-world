@@ -108,6 +108,7 @@ void diagnose_app(void *arg)
                                            : "Startprotokoll", width, height);
     if (!win)
         return;
+    window_set_icon(win, ICON_TEXT);
     window_set_resizable(win, 480, 240);
 
     unsigned shown = 0;

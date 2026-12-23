@@ -155,6 +155,9 @@ check: | $(BUILD)
 	cc -O1 -g -fsanitize=address,undefined -Wall -Wextra -o $(BUILD)/heap_test \
 	    tests/heap_test.c kernel/heap.c
 	$(BUILD)/heap_test
+	cc -O1 -g -fsanitize=address,undefined -Wall -Wextra -Wno-builtin-declaration-mismatch \
+	    -o $(BUILD)/fs_test tests/fs_test.c kernel/string.c
+	$(BUILD)/fs_test
 	cc -O1 -g -fsanitize=address,undefined -Wall -Wextra -o $(BUILD)/hid_test \
 	    tests/hid_test.c kernel/hid.c
 	$(BUILD)/hid_test

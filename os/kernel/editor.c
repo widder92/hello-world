@@ -305,8 +305,10 @@ void editor_app(void *arg)
         e->text_height = textedit_height(&e->edit);
         e->window = window_create("Editor", WIDTH, HEIGHT);
     }
-    if (e && e->window)
+    if (e && e->window) {
+        window_set_icon(e->window, ICON_EDITOR);
         window_set_resizable(e->window, 46 * FONT_W, 10 * LINE_H + STATUS_H);
+    }
     if (!e || !e->window) {
         kfree(e);
         kfree(name);
