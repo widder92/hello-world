@@ -27,6 +27,7 @@
 #include "http.h"
 #include "memory.h"
 #include "net.h"
+#include "settings.h"
 #include "storage.h"
 #include "string.h"
 #include "task.h"
@@ -52,7 +53,7 @@ static uint8_t public_key[32];
 static bool enabled;
 static bool busy;
 static uint32_t installed_build;
-static char state[96] = "noch nicht geprüft";
+static char state[160] = "noch nicht geprüft";
 
 /* Das geladene und geprüfte Update, das auf Zustimmung wartet */
 static struct {
@@ -354,13 +355,21 @@ static void update_task(void *arg)
 {
     (void)arg;
     uint32_t announced = 0;             /* für diesen Build wurde schon gefragt */
+    uint64_t next = 0;
 
+    /* Will der Benutzer gar nicht, dass von selbst gesucht wird? */
+    settings_wait_loaded(20000);
     for (;;) {
+        if (!setting(SET_AUTO_UPDATE) || time_ms() < next) {
+            task_sleep(5000);
+            continue;
+        }
         /* Auf Netzwerk warten, dann kurz Luft lassen (USB-Stick erkennen) */
-        while (!net_wait_configured(60000))
-            ;
+        if (!net_wait_configured(60000))
+            continue;
         task_sleep(4000);
 
+        next = time_ms() + CHECK_INTERVAL;
         if (update_check(false) && pending.build != announced) {
             announced = pending.build;
             /* Nachfragen: mit Oberfläche per Fenster, sonst als Hinweis */
@@ -368,7 +377,6 @@ static void update_task(void *arg)
                 klog("Update: Build %u verfügbar - mit \"update\" installieren\n",
                      pending.build);
         }
-        task_sleep(CHECK_INTERVAL);
     }
 }
 

@@ -238,6 +238,19 @@ static bool fat_set(fat_t *fs, uint32_t cluster, uint32_t value)
     return true;
 }
 
+bool fat_free_space(fat_t *fs, uint64_t *out)
+{
+    uint64_t count = 0;
+    for (uint32_t cluster = 2; cluster < fs->cluster_count + 2; cluster++) {
+        const uint8_t *entry = fat_entry(fs, cluster);
+        if (!entry)
+            return false;
+        count += (rd32(entry) & FAT_MASK) == 0;
+    }
+    *out = count * fs->sectors_per_cluster * SECTOR_SIZE;
+    return true;
+}
+
 static uint64_t cluster_lba(const fat_t *fs, uint32_t cluster)
 {
     return fs->start + fs->data_start +
@@ -900,8 +913,13 @@ static bool make_alias(const dir_t *d, const char *name, uint8_t out[11])
     return false;
 }
 
-bool fat_create(fat_t *fs, uint32_t dir_cluster, const char *name, bool directory,
-                fat_file_t *out)
+/*
+ * Trägt einen Namen in ein Verzeichnis ein. content gibt vor, was im
+ * eigentlichen Eintrag stehen soll (32 Bytes: Art, Größe, Cluster, Zeiten);
+ * den kurzen Namen darin vergibt diese Funktion.
+ */
+static bool add_entry(fat_t *fs, uint32_t dir_cluster, const char *name,
+                      const uint8_t content[32], fat_file_t *out)
 {
     uint16_t wide[LFN_ENTRIES * LFN_CHARS];
     uint32_t chars = 0;
@@ -917,7 +935,6 @@ bool fat_create(fat_t *fs, uint32_t dir_cluster, const char *name, bool director
 
     dir_t d;
     bool ok = false;
-    uint32_t content = 0;
     if (!dir_load(fs, dir_cluster, &d))
         return false;
 
@@ -951,29 +968,6 @@ bool fat_create(fat_t *fs, uint32_t dir_cluster, const char *name, bool director
     if (!make_alias(&d, name, alias))
         goto done;
 
-    if (directory) {                    /* ein Cluster mit "." und ".." */
-        content = allocate_cluster(fs);
-        uint8_t *block = content ? kzalloc(SECTOR_SIZE) : NULL;
-        if (!block)
-            goto done;
-        uint32_t parent = dir_cluster == fs->root_cluster ? 0 : dir_cluster;
-        memset(block, ' ', 11);
-        memset(block + 32, ' ', 11);
-        block[0] = '.';
-        block[32] = block[33] = '.';
-        block[11] = block[32 + 11] = ATTR_DIRECTORY;
-        wr16(block + 20, (uint16_t)(content >> 16));
-        wr16(block + 26, (uint16_t)content);
-        wr16(block + 32 + 20, (uint16_t)(parent >> 16));
-        wr16(block + 32 + 26, (uint16_t)parent);
-        stamp(block);
-        stamp(block + 32);
-        bool written = block_write(fs->dev, cluster_lba(fs, content), 1, block);
-        kfree(block);
-        if (!written)
-            goto done;
-    }
-
     /* Die Einträge des langen Namens stehen rückwärts vor dem eigentlichen. */
     uint8_t sum = lfn_checksum(alias);
     for (uint32_t i = 0; i < name_entries; i++) {
@@ -992,32 +986,24 @@ bool fat_create(fat_t *fs, uint32_t dir_cluster, const char *name, bool director
     }
     uint32_t offset = start + name_entries * 32;
     uint8_t *entry = d.data + offset;
-    memset(entry, 0, 32);
+    memcpy(entry, content, 32);
     memcpy(entry, alias, 11);
-    entry[11] = directory ? ATTR_DIRECTORY : 0x20;      /* 0x20: "Archiv" */
-    wr16(entry + 20, (uint16_t)(content >> 16));
-    wr16(entry + 26, (uint16_t)content);
-    stamp(entry);
-    wr16(entry + 14, rd16(entry + 22));                 /* angelegt = geändert */
-    wr16(entry + 16, rd16(entry + 24));
+    entry[12] = 0;                      /* Groß/klein steht im langen Namen */
     if (!dir_write(fs, &d, start, needed * 32))
         goto done;
-
     fill_file(fs, &d, dir_cluster, offset, name_entries, out);
-    forget_free_count(fs);
     ok = true;
 
 done:
-    if (!ok && content)
-        free_chain(fs, content);
     dir_free(&d);
     return ok;
 }
 
-bool fat_delete(fat_t *fs, const fat_file_t *file)
+/* Nimmt einen Namen aus seinem Verzeichnis; der Inhalt bleibt, wo er ist. */
+static bool remove_entry(fat_t *fs, const fat_file_t *file)
 {
     dir_t d;
-    if (file->directory || !dir_load(fs, file->dir_cluster, &d))
+    if (!dir_load(fs, file->dir_cluster, &d))
         return false;
 
     uint32_t start = file->dir_offset - file->name_entries * 32;
@@ -1026,14 +1012,153 @@ bool fat_delete(fat_t *fs, const fat_file_t *file)
     if (ok) {
         for (uint32_t offset = start; offset <= file->dir_offset; offset += 32)
             d.data[offset] = 0xE5;
-        ok = dir_write(fs, &d, start, file->dir_offset + 32 - start);
+        /*
+         * Zuerst der eigentliche Eintrag: Liegt der lange Name in einem anderen
+         * Sektor und kommt der nicht mehr dran, beachtet ihn niemand - umgekehrt
+         * bliebe die Datei mit ihrem kurzen Namen stehen.
+         */
+        ok = dir_write(fs, &d, file->dir_offset, 32) &&
+             dir_write(fs, &d, start, file->dir_offset + 32 - start);
     }
     dir_free(&d);
-    if (ok) {
-        free_chain(fs, file->first_cluster);
-        forget_free_count(fs);
-    }
     return ok;
+}
+
+static void set_cluster(uint8_t *entry, uint32_t cluster)
+{
+    wr16(entry + 20, (uint16_t)(cluster >> 16));
+    wr16(entry + 26, (uint16_t)cluster);
+}
+
+bool fat_create(fat_t *fs, uint32_t dir_cluster, const char *name, bool directory,
+                fat_file_t *out)
+{
+    uint8_t entry[32] = { 0 };
+    uint32_t content = 0;
+
+    if (directory) {                    /* ein Cluster mit "." und ".." */
+        content = allocate_cluster(fs);
+        uint8_t *block = content ? kzalloc(SECTOR_SIZE) : NULL;
+        bool written = false;
+        if (block) {
+            uint32_t parent = dir_cluster == fs->root_cluster ? 0 : dir_cluster;
+            memset(block, ' ', 11);
+            memset(block + 32, ' ', 11);
+            block[0] = '.';
+            block[32] = block[33] = '.';
+            block[11] = block[32 + 11] = ATTR_DIRECTORY;
+            set_cluster(block, content);
+            set_cluster(block + 32, parent);
+            stamp(block);
+            stamp(block + 32);
+            written = block_write(fs->dev, cluster_lba(fs, content), 1, block);
+            kfree(block);
+        }
+        if (!written) {
+            free_chain(fs, content);
+            return false;
+        }
+    }
+    entry[11] = directory ? ATTR_DIRECTORY : 0x20;      /* 0x20: "Archiv" */
+    set_cluster(entry, content);
+    stamp(entry);
+    wr16(entry + 14, rd16(entry + 22));                 /* angelegt = geändert */
+    wr16(entry + 16, rd16(entry + 24));
+
+    bool ok = add_entry(fs, dir_cluster, name, entry, out);
+    if (!ok)
+        free_chain(fs, content);
+    forget_free_count(fs);
+    return ok;
+}
+
+void fat_fix_parent(fat_t *fs, uint32_t folder_cluster, uint32_t dir_cluster)
+{
+    uint8_t sector[SECTOR_SIZE];
+    uint32_t parent = dir_cluster == fs->root_cluster ? 0 : dir_cluster;
+    if (!valid_cluster(fs, folder_cluster))
+        return;
+    uint64_t lba = cluster_lba(fs, folder_cluster);
+    if (block_read(fs->dev, lba, 1, sector) && sector[32] == '.' && sector[33] == '.') {
+        set_cluster(sector + 32, parent);
+        block_write(fs->dev, lba, 1, sector);
+    }
+}
+
+bool fat_move(fat_t *fs, const fat_file_t *file, uint32_t dir_cluster, const char *name,
+              fat_file_t *out)
+{
+    uint8_t sector[SECTOR_SIZE], entry[32];
+    if (!block_read(fs->dev, file->entry_sector, 1, sector))
+        return false;
+    memcpy(entry, sector + file->entry_offset, 32);
+    if (!add_entry(fs, dir_cluster, name, entry, out))
+        return false;
+
+    bool elsewhere = file->directory && file->dir_cluster != dir_cluster;
+    if (elsewhere)
+        fat_fix_parent(fs, file->first_cluster, dir_cluster);
+    if (!remove_entry(fs, file)) {
+        remove_entry(fs, out);          /* lieber der alte Name als beide */
+        if (elsewhere)
+            fat_fix_parent(fs, file->first_cluster, file->dir_cluster);
+        return false;
+    }
+    forget_free_count(fs);
+    return true;
+}
+
+bool fat_unlink(fat_t *fs, const fat_file_t *file)
+{
+    return remove_entry(fs, file);
+}
+
+bool fat_delete(fat_t *fs, const fat_file_t *file)
+{
+    if (file->directory || !remove_entry(fs, file))
+        return false;
+    free_chain(fs, file->first_cluster);
+    forget_free_count(fs);
+    return true;
+}
+
+/* Gibt alles frei, was in einem Verzeichnis steckt, und zuletzt dieses selbst. */
+static void free_tree(fat_t *fs, uint32_t first, int depth)
+{
+    dir_t d;
+    if (depth > 0 && dir_load(fs, first, &d)) {
+        for (uint32_t offset = 0; offset + 32 <= d.bytes; offset += 32) {
+            const uint8_t *entry = d.data + offset;
+            if (entry[0] == 0x00)
+                break;
+            if (entry[0] == 0xE5 || entry[0] == '.' || entry[11] == ATTR_LONG_NAME ||
+                (entry[11] & ATTR_LABEL))
+                continue;
+            uint32_t cluster = ((uint32_t)rd16(entry + 20) << 16) | rd16(entry + 26);
+            if (entry[11] & ATTR_DIRECTORY)
+                free_tree(fs, cluster, depth - 1);
+            else
+                free_chain(fs, cluster);
+        }
+        dir_free(&d);
+    }
+    free_chain(fs, first);
+}
+
+bool fat_delete_tree(fat_t *fs, const fat_file_t *file)
+{
+    if (!file->directory)
+        return fat_delete(fs, file);
+    /*
+     * Erst verschwindet der Name, dann wird der Platz frei: Fällt dazwischen
+     * der Strom aus, bleibt höchstens etwas Platz belegt - nie zeigt ein Name
+     * auf Bereiche, die schon wieder vergeben sind.
+     */
+    if (file->first_cluster == fs->root_cluster || !remove_entry(fs, file))
+        return false;
+    free_tree(fs, file->first_cluster, FAT_DEPTH_MAX);
+    forget_free_count(fs);
+    return true;
 }
 
 void fat_label(fat_t *fs, char out[12])

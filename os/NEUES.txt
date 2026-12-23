@@ -1,3 +1,12 @@
+HelloOS 0.29
+- Ordner: In "Dateien" legst du Ordner an, auch ineinander. Dateien und Ordner verschiebst du durch Ziehen mit der Maus oder mit Strg+X und Strg+V; der Pfad oben und die Ordner links führen zurück. Auch Texteditor, Bildanzeige und Dateiübertragung kennen Ordner.
+- Neues Programm "Einstellungen" (F10 oder Windows+I): Hintergrund als Farbverlauf oder eigenes Bild, Lautstärke, Mauszeiger und Doppelklick, Maustasten für Linkshänder, Tastatur, Uhrzeit, Netzwerk, Speicherplatz, Updates. Alles bleibt nach dem Neustart erhalten - auch die Tastaturbelegung.
+- Geht die Uhr falsch? Ein Klick auf die Uhr führt zur passenden Einstellung.
+- Namen dürfen jetzt Leerzeichen enthalten und länger sein, und es passen 1024 statt 256 Dateien hinein. Ordner, die du unter Windows in DATEIEN angelegt hast, erscheinen von selbst.
+- Papierkorb: nimmt auch ganze Ordner auf und bringt alles dorthin zurück, wo es lag.
+- Terminal: cd, mkdir, mv (verschieben) und cp (kopieren). Namen mit Leerzeichen stehen in Anführungszeichen.
+- Noch nicht möglich: mehrere Dateien zugleich markieren, Dateien in ein anderes Fenster ziehen, ganze Ordner mit einem Server austauschen, Kopieren und Einfügen im Texteditor. Windows-Programme laufen nicht.
+
 HelloOS 0.28
 - Der Desktop hat jetzt Symbole: Dateien, Papierkorb, Browser, Texteditor, Malen, Claude, Terminal. Doppelklick öffnet sie, ein Rechtsklick auf den Desktop zeigt ein Menü.
 - Neues Programm "Dateien" (F9): alle eigenen Dateien als Liste zum Sortieren - öffnen, anlegen, umbenennen, kopieren, löschen, mit Rechtsklick-Menü und den gewohnten Tasten (F2, Entf, Strg+C, Strg+V).
@@ -5,16 +14,9 @@ HelloOS 0.28
 - Bilder ansehen: Ein Doppelklick auf eine Bilddatei (PNG, JPEG, GIF) zeigt sie im eigenen Fenster, mit den Pfeiltasten geht es zum nächsten.
 - Fenster lassen sich minimieren, an allen Kanten und Ecken in der Größe ziehen und an den Bildschirmrand schieben: links oder rechts füllen sie die halbe Fläche, oben die ganze. Mit der Windows-Taste: +D zeigt den Desktop, +E die Dateien, +Pfeiltasten ordnen das Fenster an.
 - Geändert: Beim Start öffnet sich kein Terminal mehr von selbst (Symbol auf dem Desktop oder F1), und die Uhr in der Taskleiste zeigt keine Sekunden mehr, dafür das Datum.
-- Noch nicht möglich: Unterordner, mehrere Dateien zugleich markieren, Dateien mit der Maus in andere Fenster ziehen, Kopieren und Einfügen im Texteditor. Windows-Programme laufen nicht.
 
 HelloOS 0.27
 - Browser: Die Maus zählt. Menüs klappen auf, wenn der Zeiger darüber steht, Links und Schaltflächen reagieren beim Überfahren, und die Statuszeile zeigt, wohin ein Link führt. Skripte erfahren, worüber der Zeiger steht.
 - Browser: Was eine Seite ans Fenster hängt, bleibt dort - Kopfleisten und Tabellenköpfe beim Rollen oben, Hinweise am unteren Rand, "nach oben"-Knöpfe. Halbdurchsichtige Flächen scheinen durch.
 - Browser: Skripte bemerken, wenn sich die Seite ändert (MutationObserver) - viele Seiten warten damit auf Inhalte, die erst später entstehen.
 - Noch nicht möglich: Ziehen mit der Maus, Bereiche zum Rollen innerhalb einer Seite, Schatten, Bewegung, Schriften der Seite; Zeichenflächen, Video und Ton; Tabs. Hängt eine Seite etwas fest ins Fenster, das sich ohne JavaScript nicht schließen lässt, hilft Strg+E. JavaScript bleibt ausgeliefert ausgeschaltet.
-
-HelloOS 0.26
-- Browser: Skripte erfahren, wo etwas auf der Seite steht und wie groß es ist. Bilder und Inhalte, die eine Seite erst lädt, wenn man zu ihnen hinrollt, erscheinen jetzt; Skripte können die Seite rollen ("nach oben", "zum Abschnitt") und merken, wenn du rollst oder das Fenster größer ziehst.
-- Browser: Wikipedia und ähnliche Seiten starten ihre Skripte jetzt wirklich (bisher gaben sie nach einer Eignungsprobe auf). Mit eingeschaltetem JavaScript steht bei Wikipedia das Inhaltsverzeichnis links und lässt sich einklappen.
-- Browser: Viele Seiten sehen richtiger aus - Regeln für "das erste", "jedes zweite", "das danach", "alle außer" gelten jetzt, Knöpfe zeigen ihren echten Inhalt, und nach dem Vergrößern des Fensters ordnet sich die Seite neu an.
-- Noch nicht möglich: Menüs unter dem Mauszeiger, Bereiche zum Rollen innerhalb einer Seite, Schatten, Bewegung, Schriften der Seite; Zeichenflächen, Video und Ton; Tabs. JavaScript bleibt ausgeliefert ausgeschaltet.

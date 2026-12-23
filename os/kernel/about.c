@@ -9,6 +9,7 @@
 #include "input.h"
 #include "memory.h"
 #include "net.h"
+#include "settings.h"
 #include "shell.h"
 #include "sound.h"
 #include "string.h"
@@ -120,6 +121,7 @@ void about_app(void *arg)
 /* Der Abschiedsklang darf noch verklingen, bevor der Strom weg ist. */
 static void farewell(void)
 {
+    settings_flush();
     if (!sound_available() || sound_volume() == 0)
         return;
     sound_play(SOUND_SHUTDOWN);

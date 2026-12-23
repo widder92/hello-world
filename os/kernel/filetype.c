@@ -15,6 +15,7 @@ static const file_type_t types[] = {
     { "pdf", "PDF", ICON_FILE, NULL }, { "zip", "Archiv", ICON_FILE, NULL },
 };
 static const file_type_t unknown = { "", "Datei", ICON_FILE, NULL };
+const file_type_t file_type_folder = { "", "Ordner", ICON_FOLDER, NULL };
 
 static char lower(char c)
 {

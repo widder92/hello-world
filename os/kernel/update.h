@@ -11,7 +11,7 @@ typedef struct {
     uint32_t available_build;           /* geladen und geprüft, wartet auf Zustimmung */
     uint32_t installed_build;           /* installiert, aktiv nach Neustart */
     bool declined;                      /* der Benutzer hat "Später" gewählt */
-    char state[96];                     /* letzter Stand in Klartext */
+    char state[160];                    /* letzter Stand in Klartext */
     const char *url;
 } update_info_t;
 

@@ -2,7 +2,7 @@
  * FAT32: das Dateisystem der EFI-Systempartition, von der HelloOS startet.
  * Für das Update: Dateien mit kurzen Namen (8.3) finden, lesen und ihren
  * Inhalt austauschen. Für eigene Dateien: Verzeichnisse auflisten, Dateien
- * mit langen Namen anlegen und löschen.
+ * und Ordner mit langen Namen anlegen, verschieben und löschen.
  */
 #pragma once
 
@@ -53,6 +53,8 @@ bool fat_mount_at(fat_t *fs, block_device_t *dev, uint64_t start);
 /* Name ("Label") des Dateisystems, wie ihn Windows anzeigt; out fasst 12 Bytes. */
 void fat_label(fat_t *fs, char out[12]);
 void fat_unmount(fat_t *fs);
+/* Freier Platz in Bytes. Liest dafür die ganze Zuordnungstabelle - das kann dauern. */
+bool fat_free_space(fat_t *fs, uint64_t *out);
 
 /* Pfad mit '/' getrennt, Groß/Klein egal: "EFI/BOOT/BOOTX64.EFI". */
 bool fat_find(fat_t *fs, const char *path, fat_file_t *out);
@@ -84,5 +86,22 @@ bool fat_same_name(const char *a, const char *b);
 bool fat_create(fat_t *fs, uint32_t dir_cluster, const char *name, bool directory,
                 fat_file_t *out);
 
+/*
+ * Gibt einer Datei oder einem Ordner einen neuen Namen, auch in einem anderen
+ * Verzeichnis (dir_cluster); der Inhalt wird dabei nicht kopiert. Der Name
+ * darf dort noch nicht vorkommen - außer als Eintrag dieser Datei selbst.
+ * Fällt mittendrin der Strom aus, stehen beide Namen da und zeigen auf
+ * denselben Inhalt; einen davon nimmt dann fat_unlink() weg.
+ */
+bool fat_move(fat_t *fs, const fat_file_t *file, uint32_t dir_cluster, const char *name,
+              fat_file_t *out);
+bool fat_unlink(fat_t *fs, const fat_file_t *file);
+/* Trägt in einem Ordner (".." darin) ein, in welchem Verzeichnis er liegt. */
+void fat_fix_parent(fat_t *fs, uint32_t folder_cluster, uint32_t dir_cluster);
+
 /* Löscht eine Datei (kein Verzeichnis), die fat_list()/fat_lookup() geliefert hat. */
 bool fat_delete(fat_t *fs, const fat_file_t *file);
+
+/* Löscht eine Datei oder einen Ordner samt allem, was darin ist. */
+#define FAT_DEPTH_MAX 128               /* so tief dürfen Ordner dabei verschachtelt sein */
+bool fat_delete_tree(fat_t *fs, const fat_file_t *file);

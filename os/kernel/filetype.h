@@ -13,6 +13,8 @@ typedef struct {
 /* Liefert immer etwas; für unbekannte Endungen eine allgemeine Beschreibung. */
 const file_type_t *file_type(const char *name);
 bool file_is_picture(const char *name);
+/* Dieselbe Beschreibung für Ordner */
+extern const file_type_t file_type_folder;
 
 /* Vergleicht zwei Namen für die Sortierung: ohne Groß/klein, Zahlen nach ihrem Wert. */
 int file_name_compare(const char *a, const char *b);

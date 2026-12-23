@@ -25,6 +25,14 @@ typedef enum {
     ICON_TRANSFER,
     ICON_UPDATE,
     ICON_POWER,
+    ICON_SETTINGS,
+    /* Seiten der Einstellungen */
+    ICON_SOUND,
+    ICON_MOUSE,
+    ICON_KEYBOARD,
+    ICON_CLOCK,
+    ICON_NETWORK,
+    ICON_DISK,
     ICON_COUNT,
 } icon_t;
 

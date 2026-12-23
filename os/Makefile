@@ -156,8 +156,14 @@ check: | $(BUILD)
 	    tests/heap_test.c kernel/heap.c
 	$(BUILD)/heap_test
 	cc -O1 -g -fsanitize=address,undefined -Wall -Wextra -Wno-builtin-declaration-mismatch \
-	    -o $(BUILD)/fs_test tests/fs_test.c kernel/string.c
+	    -include tests/host_cpu.h -o $(BUILD)/fs_test tests/fs_test.c kernel/storage.c \
+	    kernel/fat.c kernel/string.c
 	$(BUILD)/fs_test
+	cc -O1 -g -fsanitize=address,undefined -Wall -Wextra -Wno-builtin-declaration-mismatch \
+	    -include tests/host_cpu.h -o $(BUILD)/settings_test tests/settings_test.c kernel/time.c \
+	    kernel/background.c kernel/string.c kernel/image.c kernel/image_png.c \
+	    kernel/image_jpeg.c kernel/image_gif.c kernel/inflate.c
+	$(BUILD)/settings_test
 	cc -O1 -g -fsanitize=address,undefined -Wall -Wextra -o $(BUILD)/hid_test \
 	    tests/hid_test.c kernel/hid.c
 	$(BUILD)/hid_test

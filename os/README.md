@@ -2,13 +2,14 @@
 
 Ein kleines, von Grund auf selbst geschriebenes Betriebssystem für PCs mit
 64-Bit-Prozessor (x86-64) und UEFI – mit einem Desktop, der sich wie Windows
-bedient (Symbole, Startmenü, Dateimanager, Papierkorb),
+bedient (Symbole, Startmenü, Dateimanager mit Ordnern, Papierkorb,
+Einstellungen),
 Netzwerk, einem eigenen Browser (mit eigener JavaScript-Maschine), Texteditor,
 verschlüsselter Dateiübertragung (SFTP), signierten Updates und eingebautem
-Claude. Kein Linux, kein GRUB, keine fremde Bibliothek: rund 72 000 Zeilen C
+Claude. Kein Linux, kein GRUB, keine fremde Bibliothek: rund 75 000 Zeilen C
 und etwas Assembler.
 
-![Der Desktop mit Symbolen, dem Programm „Dateien" und der Bildanzeige](docs/screenshot.png)
+![Der Desktop mit eigenem Hintergrundbild, dem Programm „Dateien" und der Bildanzeige](docs/screenshot.png)
 
 ## Was es kann
 
@@ -20,11 +21,14 @@ und etwas Assembler.
   Menüs per Rechtsklick; Fenster zum Verschieben, Minimieren, Maximieren, zum
   Ziehen an allen Kanten und zum Andocken am Bildschirmrand; geglättete
   Schrift – gezeichnet direkt in den Bildspeicher der Grafikkarte
-- **Dateien verwalten**: ein Dateimanager zum Öffnen, Anlegen, Umbenennen,
-  Kopieren und Löschen, mit Papierkorb
+- **Dateien verwalten**: ein Dateimanager mit Ordnern zum Öffnen, Anlegen,
+  Umbenennen, Kopieren, Verschieben (auch durch Ziehen mit der Maus) und
+  Löschen, mit Papierkorb
+- **Einstellungen** in einem Fenster: Hintergrund (Farbverlauf oder eigenes
+  Bild), Ton, Maus, Tastatur, Uhrzeit, Netzwerk, Speicher und Updates
 - **Programme**: Dateien, Browser, Terminal mit Shell (mehrere gleichzeitig),
-  Texteditor, Bildanzeige, Dateiübertragung, Systemmonitor, Malprogramm, Info-
-  und Ausschalten-Dialog
+  Texteditor, Bildanzeige, Dateiübertragung, Einstellungen, Systemmonitor,
+  Malprogramm, Info- und Ausschalten-Dialog
 - **Browser**: zeigt Webseiten in echter Schrift mit Überschriften, Links,
   Formularen und Bildern (PNG, JPEG, GIF), wertet die Stylesheets der Seite
   aus (Farben, Hintergründe, Schriftgrößen, Ausrichtung, Ausgeblendetes,
@@ -57,7 +61,7 @@ und etwas Assembler.
   dem Datenträger, von dem es gestartet wurde
 - **Ton**: Klänge beim Start, beim Herunterfahren, bei Rückfragen und Fehlern
   über Intel HD Audio, mit Lautstärkeknopf in der Taskleiste
-- 37 Shell-Befehle
+- 41 Shell-Befehle
 - **Serielle Konsole** mit eigener Shell – praktisch für Tests ohne Bildschirm
 
 ![Netzwerk: eine Webseite über HTTPS im Terminal](docs/screenshot-netz.png)
@@ -266,7 +270,7 @@ Fassungen und zeigen noch deren Fensterrahmen.)
 | Aktion | Maus | Tastatur |
 | --- | --- | --- |
 | Startmenü öffnen | „Start" unten links | Windows-Taste oder Strg+Esc, dann Pfeiltasten und Enter |
-| Programm starten | Doppelklick auf ein Symbol oder im Startmenü anklicken | F1 Terminal, F2 Monitor, F3 Malen, F4 Info, F5 Claude, F6 Editor, F7 Transfer, F8 Browser, F9 Dateien (auch Windows+E); auf dem Desktop: Pfeiltasten und Enter |
+| Programm starten | Doppelklick auf ein Symbol oder im Startmenü anklicken | F1 Terminal, F2 Monitor, F3 Malen, F4 Info, F5 Claude, F6 Editor, F7 Transfer, F8 Browser, F9 Dateien (auch Windows+E), F10 Einstellungen (auch Windows+I); auf dem Desktop: Pfeiltasten und Enter |
 | Fenster wechseln | Fenster oder dessen Knopf in der Taskleiste anklicken | Alt+Tab |
 | Fenster verschieben | an der Titelleiste ziehen | – |
 | Fenstergröße ändern | an einer Kante oder Ecke ziehen | – |
@@ -276,7 +280,9 @@ Fassungen und zeigen noch deren Fensterrahmen.)
 | Alle Fenster weg, Desktop zeigen | schmaler Streifen ganz rechts in der Taskleiste; noch ein Klick holt sie zurück | Windows+D |
 | Fenster schließen | ✕ in der Titelleiste | Alt+F4 |
 | Menü zu einer Sache | Rechtsklick auf Desktop, Titelleiste, Knopf in der Taskleiste oder Datei | – |
-| Lautstärke | Knopf „Ton" in der Taskleiste: jeder Klick eine Stufe leiser, zuletzt aus | `sound 50`, `sound aus` im Terminal |
+| Lautstärke | Knopf „Ton" in der Taskleiste: jeder Klick eine Stufe leiser, zuletzt aus; Rechtsklick öffnet den Regler | `sound 50`, `sound aus` im Terminal |
+| Uhr stellen | Klick auf die Uhr | – |
+| Hintergrund ändern | Rechtsklick auf den Desktop | – |
 | Ausschalten / Neustart | roter Knopf rechts in der Taskleiste oder „Ausschalten" im Startmenü | `shutdown` bzw. `reboot` im Terminal |
 
 ### Befehle im Terminal
@@ -291,7 +297,7 @@ Fassungen und zeigen noch deren Fensterrahmen.)
 | `spawn counter [n]` | Hintergrund-Task, der im Sekundentakt bis *n* zählt |
 | `spawn burn` | Hintergrund-Task, der pausenlos rechnet (zeigt die Präemption) |
 | `kill <pid>` | Task beenden |
-| `start <programm>` | `terminal`, `monitor`, `malen`, `info`, `claude`, `editor`, `transfer`, `browser`, `dateien`, `bilder` oder `aus` öffnen |
+| `start <programm>` | `terminal`, `monitor`, `malen`, `info`, `claude`, `editor`, `transfer`, `browser`, `dateien`, `bilder`, `einstellungen` oder `aus` öffnen |
 | `net` | Netzwerkkarte, Adressen, Paketzähler; `net dns <adresse>` setzt den DNS-Server |
 | `ping <ziel>` | prüft, ob ein Rechner antwortet |
 | `dns <name>` | löst einen Namen in eine IPv4-Adresse auf |
@@ -304,27 +310,60 @@ Fassungen und zeigen noch deren Fensterrahmen.)
 | `claude <frage>` | mit Claude sprechen (siehe [Claude](#claude)) |
 | `disk` | zeigt alle Datenträger, ihre FAT32-Partitionen und wo HelloOS speichert |
 | `log [fenster]` | Startprotokoll: was die Treiber beim Start gemeldet haben (USB-Geräte, Netzwerk, Ton, Datenträger) |
-| `ls`, `cat <datei>`, `rm <datei>` | Dateien auflisten, anzeigen, endgültig löschen |
-| `ren <datei> <neu>` | Datei umbenennen |
-| `papierkorb` | zeigt den Papierkorb; `papierkorb hinein <datei>`, `papierkorb zurück <datei>`, `papierkorb leeren` |
+| `ls [ordner]`, `cat <datei>` | Dateien und Ordner auflisten; eine Datei anzeigen |
+| `cd [ordner]` | Ordner wechseln: `cd Urlaub`, `cd ..` eine Ebene höher, `cd` ganz nach oben |
+| `mkdir <ordner>` | Ordner anlegen |
+| `cp <datei> <ziel>`, `mv <datei> <ziel>` | Datei oder ganzen Ordner kopieren bzw. verschieben; Vorhandenes wird nie überschrieben |
+| `ren <datei> <neu>` | Datei oder Ordner umbenennen |
+| `rm <datei>` | Datei oder leeren Ordner endgültig löschen |
+| `papierkorb` | zeigt den Papierkorb; `papierkorb hinein <datei>`, `papierkorb zurück <datei>`, `papierkorb leeren` (auch für Ordner) |
 | `edit [datei]` | Datei im Texteditor öffnen (oder neu anlegen) |
 | `sha256 <datei>` | Prüfsumme einer Datei |
 | `write <datei> <text>` | Datei (über)schreiben |
 | `append <datei> <text>` | Zeile anhängen |
 | `echo <text>` | Text ausgeben |
 | `sound [0-100\|aus\|test]` | Soundkarte und Lautstärke anzeigen, Lautstärke setzen, Klang abspielen |
-| `keymap [de\|us]` | Tastaturbelegung anzeigen oder umschalten (Standard: `de`) |
+| `keymap [de\|us]` | Tastaturbelegung anzeigen oder umschalten (Standard: `de`); gilt auch nach dem Neustart |
 | `history`, `clear` | Befehlsverlauf, Terminal leeren |
 | `panic` | löst absichtlich eine CPU-Ausnahme aus |
 | `reboot`, `shutdown` | Neustart, Herunterfahren |
 
+Dateien in Ordnern nennst du mit ihrem Pfad: `cat Urlaub/plan.txt`. Ein `/`
+am Anfang zählt von der obersten Ebene, sonst gilt der Ordner, in dem das
+Terminal gerade steht – er steht in der Eingabezeile (`helloos:Urlaub>`).
+Namen mit Leerzeichen gehören in Anführungszeichen: `cd "Sommer 2026"`.
+
 In der Größe ändern lassen sich Dateien, Bildanzeige, Browser, Terminal,
-Texteditor, Dateiübertragung und Claude; Systemmonitor, Malprogramm und die Dialoge haben
-eine feste Größe. Beim Ziehen zeigt ein Rahmen die künftige Größe – das
+Texteditor, Dateiübertragung und Claude; Einstellungen, Systemmonitor,
+Malprogramm und die Dialoge haben eine feste Größe. Beim Ziehen zeigt ein Rahmen die künftige Größe – das
 Fenster folgt, sobald du loslässt.
 
 Pfeil hoch/runter blättert im Verlauf, Strg+C verwirft die Eingabe,
 Strg+L leert das Terminal.
+
+## Einstellungen
+
+![Das Einstellungsfenster: Farbverläufe und eigene Bilder als Hintergrund](docs/screenshot-einstellungen.png)
+
+Startmenü → „Einstellungen", F10 oder Windows+I. Jede Änderung gilt sofort und
+wird auf dem HelloOS-Datenträger gesichert; einen Knopf „Übernehmen" gibt es
+nicht. Alles geht auch ohne Maus: Pfeiltasten wählen links die Seite, Tab geht
+zu den Reglern und Knöpfen, Leertaste oder Enter schaltet.
+
+| Seite | Was sich einstellen lässt |
+| --- | --- |
+| Darstellung | Hintergrund: acht Farbverläufe oder eines deiner Bilder (PNG, JPEG, GIF) – es füllt den Bildschirm, was übersteht, wird abgeschnitten. HelloOS merkt sich eine Kopie, das Original darfst du also verschieben oder löschen. Geht auch direkt aus „Dateien" und der Bildanzeige: Rechtsklick auf das Bild |
+| Ton | Lautstärke, Klang zum Ausprobieren |
+| Maus | Tempo des Zeigers, Maustasten vertauschen (für Linkshänder), Tempo des Doppelklicks mit Testfeld |
+| Tastatur | deutsche oder US-Belegung, mit Feld zum Ausprobieren |
+| Uhrzeit | ob die Uhr des Rechners in Ortszeit läuft (so stellt sie Windows) oder in Weltzeit (Linux, Mac) – dann rechnet HelloOS die deutsche Zeit samt Sommerzeit aus; dazu eine Korrektur in Stunden und Minuten. Die Uhr des Rechners selbst ändert HelloOS nicht |
+| Netzwerk | zeigt Karte, Adressen und Verbindung (nur Anzeige: Die Adresse teilt der Router zu) |
+| Speicher | freier Platz auf dem HelloOS-Datenträger, Zahl der Dateien, Papierkorb leeren |
+| Updates | Version, jetzt nach Updates suchen, die regelmäßige Suche abschalten |
+
+Gespeichert wird im Ordner `HELLOOS` des Datenträgers: `einstellungen.txt` ist
+eine lesbare Textdatei, `hintergrund.dat` die Kopie des Bilds. Löschst du
+beide unter Windows, startet HelloOS wieder mit den Standardwerten.
 
 ## Ton
 
@@ -771,34 +810,40 @@ dahin in Etappen.
 
 ### Das Programm „Dateien" und der Papierkorb
 
-Symbol auf dem Desktop, F9 oder Windows+E. Links wählst du zwischen „Eigene
-Dateien" und „Papierkorb", rechts steht die Liste; ein Klick auf „Name", „Art"
-oder „Größe" sortiert, ein zweiter dreht die Reihenfolge um. Im schmalen
-Fenster fehlt die Spalte „Art" zugunsten der Namen.
+Symbol auf dem Desktop, F9 oder Windows+E. Links stehen die obersten Ordner und
+der Papierkorb, rechts der Inhalt – Ordner zuerst; ein Klick auf „Name", „Art"
+oder „Größe" sortiert, ein zweiter dreht die Reihenfolge um. Über der Liste
+steht, wo du bist (`Eigene Dateien › Fotos › Sommer 2026`): Jeder Teil lässt
+sich anklicken. Im schmalen Fenster fehlt die Spalte „Art" zugunsten der Namen.
 
 | Aktion | Maus | Taste |
 | --- | --- | --- |
-| öffnen | Doppelklick | Enter |
-| neue Datei | „Neu" | Strg+N |
+| öffnen (Datei oder Ordner) | Doppelklick | Enter |
+| eine Ebene höher | „Hoch" oder ein Teil des Pfads | Rücktaste oder Alt+Pfeil hoch |
+| neuer Ordner | „Neuer Ordner" | Strg+Umschalt+N |
+| neue Datei | „Neue Datei" | Strg+N |
 | umbenennen | „Umbenennen" | F2 |
-| kopieren, einfügen | Rechtsklick; „Kopie anlegen" macht beides | Strg+C, Strg+V |
-| in den Papierkorb | „Löschen" | Entf |
+| verschieben | auf einen Ordner ziehen – in der Liste, links oder im Pfad | Strg+X, dort Strg+V |
+| kopieren | Rechtsklick; „Kopie anlegen" kopiert gleich daneben | Strg+C, dort Strg+V |
+| in den Papierkorb | „Löschen" oder dorthin ziehen | Entf |
 | endgültig löschen (mit Rückfrage) | im Papierkorb | Umschalt+Entf |
 | zwischen Dateien und Papierkorb wechseln | links anklicken | Tab |
 
 Ein Doppelklick öffnet Bilder (PNG, JPEG, GIF) in der Bildanzeige und Texte im
 Editor. Die Bildanzeige passt das Bild ins Fenster ein; Pfeiltasten, Mausrad
-oder die Knöpfe unten gehen zum nächsten.
+oder die Knöpfe unten gehen zum nächsten im selben Ordner. Rechtsklick auf ein
+Bild → „Als Hintergrund verwenden".
 
 **Papierkorb:** Was du in „Dateien" löschst, liegt danach im Ordner
-`PAPIERKORB` auf dem Datenträger und übersteht auch einen Neustart. „Zurückholen"
-bringt es zurück; gibt es den Namen inzwischen wieder, bekommt es eine Nummer
-(`notiz-2.txt`). Der Inhalt zählt zu den 256 Dateien, die HelloOS höchstens
-verwaltet. Der Befehl `rm` und das Löschen in der Dateiübertragung gehen am
+`PAPIERKORB` auf dem Datenträger und übersteht auch einen Neustart – ein Ordner
+mit allem, was darin ist. „Zurückholen" bringt es dorthin zurück, wo es lag;
+gibt es den Namen dort inzwischen wieder, bekommt es eine Nummer
+(`notiz-2.txt`), und ein gelöschter Ordner entsteht neu. Der Inhalt zählt zu
+den 1024 Einträgen, die HelloOS höchstens verwaltet. Der Befehl `rm` geht am
 Papierkorb vorbei.
 
-Mehrere Dateien auf einmal markieren, Unterordner und das Ziehen von Dateien
-mit der Maus gibt es noch nicht.
+Mehrere Dateien auf einmal markieren und Dateien in ein anderes Fenster ziehen
+geht noch nicht.
 
 ### Wo die Dateien liegen
 
@@ -808,9 +853,13 @@ sofort auf dem Datenträger gesichert, von dem HelloOS gestartet wurde – dem
 USB-Stick oder der eigenen Partition auf der internen Platte. Beim nächsten
 Start ist alles wieder da.
 
-- Dort liegen die Dateien im Ordner **`DATEIEN`**. Unter Windows kannst du sie
-  ganz normal öffnen, kopieren und neue dazulegen (Stick einstecken bzw. das
-  Laufwerk HELLOOS öffnen) – HelloOS lädt sie beim nächsten Start mit.
+- Dort liegen die Dateien im Ordner **`DATEIEN`**, mit denselben Unterordnern
+  wie in HelloOS. Unter Windows kannst du sie ganz normal öffnen, kopieren und
+  neue dazulegen, auch ganze Ordner (Stick einstecken bzw. das Laufwerk
+  HELLOOS öffnen) – HelloOS zeigt sie nach dem nächsten Start.
+- Was HelloOS nicht zeigen kann – etwa Dateien über 32 MB –, lässt es
+  unangetastet. „Dateien" nennt unten die Anzahl, und ein Ordner mit solchem
+  Inhalt lässt sich in HelloOS nicht endgültig löschen.
 - `ls` zeigt hinter jeder Datei, ob sie gesichert ist. Steckt kein Stick
   (etwa in QEMU ohne USB-Laufwerk), arbeitet HelloOS nur im Arbeitsspeicher
   und sagt das auch.
@@ -818,15 +867,16 @@ Start ist alles wieder da.
   umgeschaltet. Ein Stromausfall hinterlässt also die alte oder die neue
   Datei, keine halbe (eine gerade erst angelegte kann dabei leer bleiben).
 
-Grenzen: eine flache Liste ohne Unterordner, höchstens 256 Dateien von je bis
-zu 32 MB; Namen bis 63 Zeichen ohne Leerzeichen und ohne `/ \ : * ? " < > |`.
+Grenzen: zusammen höchstens 1024 Dateien und Ordner (der Papierkorb zählt mit),
+je Datei bis zu 32 MB. Ein Name fasst bis zu 127 Bytes, der ganze Pfad bis zu
+255 (Umlaute zählen doppelt); `/ \ : * ? " < > |` sind darin nicht erlaubt.
 Groß- und Kleinschreibung unterscheidet HelloOS bei Namen nicht (wie Windows).
 In QEMU ist „der Stick" die Datei `build/helloos.img` – ein neuer Build ersetzt
 sie und damit auch die darin gespeicherten Dateien.
 
 ## Webseite bearbeiten: Editor und Dateiübertragung
 
-![Dateiübertragung: links die eigenen Dateien, rechts der Server](docs/screenshot-transfer.png)
+![Dateiübertragung: links ein eigener Ordner, rechts der Server](docs/screenshot-transfer.png)
 
 Der Weg einer Änderung an einer Webseite: Datei vom Server holen, im Editor
 ändern, wieder hochladen.
@@ -844,14 +894,16 @@ unter „SSH-Zugang" oder „SFTP".
   Nach deinem „Vertrauen" merkt sich HelloOS den Schlüssel auf dem Stick;
   ändert er sich später, erscheint eine deutliche Warnung.
 - **Bedienung:** Doppelklick (oder Enter) öffnet einen Ordner auf dem Server
-  bzw. holt eine Datei; links öffnet er die Datei im Editor. Hochladen,
-  Löschen und neue Ordner gehen über die Knöpfe. Bevor etwas überschrieben
-  oder gelöscht wird, fragt HelloOS nach.
+  bzw. holt eine Datei in den Ordner, der links offen ist; links öffnet er
+  einen Ordner oder die Datei im Editor. Hochladen, Löschen und neue Ordner
+  gehen über die Knöpfe. Bevor etwas überschrieben oder gelöscht wird, fragt
+  HelloOS nach; eigene Dateien kommen in den Papierkorb.
 - **Passwort:** Es wird nur für die Anmeldung benutzt und nirgends
   gespeichert. Server, Port und Benutzer der letzten Verbindung merkt sich
   HelloOS (Ordner `HELLOOS` auf dem Stick).
 - Im Terminal geht dasselbe mit `sftp benutzer@server` und den Befehlen
-  `ls`, `cd`, `get`, `put`, `rm`, `mkdir`, `mv` (`hilfe` zeigt alle).
+  `ls`, `cd`, `get`, `put`, `rm`, `mkdir`, `mv` (`hilfe` zeigt alle); `lls`
+  und `lcd` zeigen und wechseln den eigenen Ordner.
 
 Was unterstützt wird: SFTP über SSH 2 mit den Verfahren aktueller Server
 (Schlüsselaustausch curve25519 oder ECDH P-256; Serverschlüssel Ed25519, ECDSA
@@ -863,9 +915,6 @@ Was **nicht** geht:
   an, kann HelloOS dort nichts übertragen.
 - **Anmeldung nur mit Passwort**, nicht mit Schlüsseldatei.
 - Nur einzelne Dateien, keine ganzen Ordner auf einmal; Dateien bis 32 MB.
-- Auf der eigenen Seite gibt es keine Unterordner. Zwei Dateien gleichen
-  Namens aus verschiedenen Server-Ordnern (`index.html`) überschreiben sich
-  hier gegenseitig – HelloOS fragt vorher.
 - Sehr alte Server, die nur veraltete Verfahren anbieten, werden mit einer
   Meldung abgelehnt, die die angebotenen Verfahren nennt.
 
@@ -874,7 +923,8 @@ Was **nicht** geht:
 ![Der Texteditor mit einer HTML-Datei](docs/screenshot-editor.png)
 
 Symbol „Texteditor", F6 oder `edit <datei>` im Terminal. Ohne Dateinamen erscheint
-eine Liste zum Anklicken; ein neuer Name legt eine neue Datei an.
+eine Liste zum Anklicken, durch deren Ordner du blättern kannst; ein neuer Name
+legt eine neue Datei an.
 
 | Taste | Wirkung |
 | --- | --- |
@@ -977,8 +1027,8 @@ Claude arbeitet mit denselben Befehlen wie du im Terminal, in drei Stufen:
 
 | Stufe | Befehle |
 | --- | --- |
-| ohne Rückfrage | nur Anzeigen: `info`, `mem`, `uptime`, `date`, `ps`, `ls`, `cat`, `sha256`, `disk`, `news`, `history`, `net`, `keymap` und `papierkorb` ohne Angaben, außerdem `echo` und `start` |
-| erst nach deiner Zustimmung | alles, was etwas verändert oder ins Netz geht: `write`, `append`, `rm`, `ren`, `papierkorb` mit Angaben, `edit`, `kill`, `spawn`, `web`, `browse`, `get`, `ping`, `dns`, `update`, `reboot`, `shutdown`, … |
+| ohne Rückfrage | nur Anzeigen: `info`, `mem`, `uptime`, `date`, `ps`, `ls`, `cd`, `cat`, `sha256`, `disk`, `news`, `history`, `net`, `keymap` und `papierkorb` ohne Angaben, außerdem `echo` und `start` |
+| erst nach deiner Zustimmung | alles, was etwas verändert oder ins Netz geht: `write`, `append`, `mkdir`, `cp`, `mv`, `ren`, `rm`, `papierkorb` mit Angaben, `edit`, `kill`, `spawn`, `web`, `browse`, `get`, `ping`, `dns`, `update`, `reboot`, `shutdown`, … |
 | nie | `panic`, `claude` selbst und `sftp` – Verbindungen zu deinem Server baust nur du auf |
 
 Vor einer Rückfrage steht der vollständige Befehl im Verlauf; im Fenster
@@ -1025,7 +1075,8 @@ zu fragen.
    eine größere Build-Nummer als die eigene, folgt das Paket `helloos.upd`.
    Es wird nur akzeptiert, wenn seine **Ed25519-Signatur** zum öffentlichen
    Schlüssel passt, der in den Kernel eingebaut ist, und wenn die mitsignierte
-   Build-Nummer wirklich neuer ist.
+   Build-Nummer wirklich neuer ist. Unter „Einstellungen" → „Updates" lässt
+   sich diese Suche abschalten; dann sucht HelloOS nur noch, wenn du es sagst.
 2. **Fragen.** Ein Fenster zeigt, was die neue Version bringt, und bietet
    „Jetzt installieren" und „Später" an. Wer „Später" wählt, wird für diese
    Version nicht noch einmal von selbst gefragt; in der Taskleiste bleibt der
@@ -1147,7 +1198,7 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `kernel/main.c` | Initialisierung, Leerlauf |
 | `kernel/lowlevel.asm` | Interrupt-Einsprünge, Task-Wechsel |
 | `kernel/interrupts.c` | GDT, IDT, Ausnahmen, Local APIC, Systemtakt |
-| `kernel/time.c` | Zeitmessung, Datum und Uhrzeit |
+| `kernel/time.c` | Zeitmessung, Datum und Uhrzeit, Sommerzeit |
 | `kernel/memory.c`, `kernel/heap.c` | Seitenvergabe, Seitentabellen; der Heap (Listen freier Blöcke nach Größe) |
 | `kernel/task.c` | Tasks und Scheduler |
 | `kernel/console.c`, `kernel/serial.c` | Konsolen, `kprintf`, serielle Schnittstelle |
@@ -1156,7 +1207,9 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `kernel/nvme.c`, `kernel/ahci.c` | interne Datenträger: NVMe-SSDs und SATA-Platten |
 | `kernel/install.c` | Start-Assistent: Einrichten auf der internen Platte über die Firmware |
 | `kernel/block.c`, `kernel/fat.c` | Blockgeräte samt Schreibsperre für interne Platten, FAT32 |
-| `kernel/fs.c`, `kernel/storage.c` | eigene Dateien und Papierkorb im Arbeitsspeicher; Sicherung auf dem HelloOS-Datenträger |
+| `kernel/fs.c`, `kernel/storage.c` | eigene Dateien, Ordner und Papierkorb im Arbeitsspeicher; Sicherung auf dem HelloOS-Datenträger |
+| `kernel/listing.c` | einen Ordner sortiert auflisten – für Dateimanager, Editor, Bildanzeige und Dateiübertragung |
+| `kernel/settings.c`, `kernel/settings_app.c`, `kernel/background.c` | Einstellungen merken und anwenden, das Fenster dazu, Farbverläufe und Bild für den Hintergrund |
 | `kernel/e1000.c`, `kernel/igc.c` | Treiber für Intel-Netzwerkkarten: e1000-Familie; I225/I226 und Verwandte |
 | `kernel/net.c`, `kernel/tcp.c` | ARP, IPv4, ICMP, UDP, DHCP, DNS; TCP |
 | `kernel/crypto_*.c` | SHA-2, HMAC/HKDF, ChaCha20-Poly1305, AES-CTR, X25519, Ed25519, RSA, ECDSA, ECDH |
@@ -1190,7 +1243,8 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `tools/smoke-test.sh` | automatischer Boot-Test in QEMU |
 | `tests/crypto_test.py` | Kryptografie gegen `hashlib` und `cryptography` prüfen |
 | `tests/web_test.c` | Web-Adressen und Seitenaufbau prüfen (Text, Tabellen, Kästen neben dem Text, Spalten und Raster, HTML5), auch mit beschädigten Seiten |
-| `tests/fs_test.c` | eigene Dateien prüfen: umbenennen, Papierkorb, freie Namen, voller oder widerspenstiger Datenträger; dazu zufällige Folgen von Aktionen |
+| `tests/fs_test.c` | eigene Dateien prüfen, bis hinunter zum FAT32-Dateisystem: Ordner, Pfade, umbenennen, verschieben, kopieren, Papierkorb, voller oder widerspenstiger Datenträger, Abbruch mittendrin; dazu zufällige Folgen von Aktionen |
+| `tests/settings_test.c` | Einstellungen prüfen: sichern und laden, von Hand veränderte oder beschädigte Dateien, Hintergrundbild; Uhrzeit und Sommerzeit bis 2099 gegen die C-Bibliothek |
 | `tests/block_test.c` | Schreibsperre für interne Platten prüfen |
 | `tests/heap_test.c` | Kernel-Heap prüfen: zufälliges Anfordern und Freigeben, Verkettungen, voller Speicher |
 | `tests/js_test.c`, `tests/js/*.js`, `tests/js_oracle.js` | JavaScript-Maschine prüfen (auch mit ständiger Speicherbereinigung und mit verstümmelten Skripten); die Erwartungen prüft Node.js gegen, wenn es installiert ist |
@@ -1213,13 +1267,13 @@ aber nicht gegen Seitenkanäle gehärtet, und der Zufallsgenerator ist einfach
 gehalten. Naheliegende nächste Schritte:
 
 - Claudes Antworten Wort für Wort anzeigen (Streaming), Gespräche speichern
-- Unterordner für eigene Dateien, ganze Ordner übertragen, Anmeldung mit Schlüsseldatei
+- in der Dateiübertragung: ganze Ordner übertragen, Anmeldung mit Schlüsseldatei
 - im Editor: Markieren, Kopieren und Einfügen, Suchen, Rückgängig
 - weitere Netzwerkkarten (Realtek), WLAN
 - User-Modus (Ring 3) mit Systemaufrufen und getrennten Adressräumen
 - Programme aus Dateien laden (ELF), mehrere Prozessorkerne
-- in „Dateien": mehrere Dateien zugleich markieren, Dateien mit der Maus ziehen
-- Einstellungen als Fenster (Hintergrundbild, Tastatur, Ton), Symbole auf dem Desktop verschieben
+- in „Dateien": mehrere Dateien zugleich markieren, Dateien in andere Fenster ziehen, suchen
+- Symbole auf dem Desktop verschieben, eigene Dateien dort ablegen
 - im Browser: Rollbereiche in der Seite (`overflow: auto`), Schatten, Durchsichtigkeit ganzer Elemente, Bewegung; WebP- und SVG-Bilder; Tabs
 - JavaScript: Zeichenflächen (Canvas); Ziehen mit der Maus; eine Schutzwand zwischen Skripten und System (dafür braucht es den User-Modus)
 - echte Schrift auch in Terminal, Editor und Eingabefeldern; Hinting für schärfere kleine Schrift

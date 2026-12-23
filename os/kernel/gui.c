@@ -1,5 +1,6 @@
 #include "gui.h"
 #include "apps.h"
+#include "background.h"
 #include "bootinfo.h"
 #include "console.h"
 #include "cpu.h"
@@ -8,6 +9,7 @@
 #include "input.h"
 #include "memory.h"
 #include "serial.h"
+#include "settings.h"
 #include "sound.h"
 #include "shell.h"
 #include "string.h"
@@ -24,7 +26,6 @@
 #define EDGE_TOP      3                 /* ... und so weit innerhalb der Titelleiste */
 #define EDGE_CORNER   14                /* Länge der Ecken, die in beide Richtungen ziehen */
 #define DRAG_START    4                 /* erst ab so vielen Pixeln wird ein Klick zum Ziehen */
-#define DOUBLE_CLICK  450               /* Millisekunden */
 #define EVENT_QUEUE   64
 #define RAW_QUEUE     256
 
@@ -37,9 +38,6 @@
 #define PEEK_W        8                 /* Streifen ganz rechts: "Desktop anzeigen" */
 
 /* Farben der Oberfläche */
-#define C_DESKTOP_TOP    RGB(22, 38, 70)
-#define C_DESKTOP_BOTTOM RGB(48, 112, 140)
-#define C_WATERMARK      RGB(66, 132, 158)
 #define C_TASKBAR        RGB(22, 26, 34)
 #define C_TASKBAR_LINE   RGB(60, 68, 84)
 #define C_BUTTON         RGB(44, 52, 68)
@@ -661,11 +659,12 @@ static const struct {
     { "Dateien übertragen", "transfer", ICON_TRANSFER },
     { "Browser", "browser", ICON_BROWSER },
     { "Dateien", "dateien", ICON_FOLDER },
+    { "Einstellungen", "einstellungen", ICON_SETTINGS },
 };
 #define LAUNCHER_COUNT ((int)(sizeof(launchers) / sizeof(launchers[0])))
 
 /* Reihenfolge im Startmenü: das Wichtigste oben */
-static const int menu_order[] = { 8, 7, 5, 6, 0, 4, 2, 1, 3 };
+static const int menu_order[] = { 8, 7, 5, 6, 0, 4, 2, 1, 9, 3 };
 
 #define WINDOW_BUTTON_MAX 168           /* so breit sind die Knöpfe der Fenster höchstens ... */
 #define WINDOW_BUTTON_MIN 34            /* ... und so schmal, wenn es viele sind (nur das Symbol) */
@@ -1195,16 +1194,45 @@ static void draw_shortcut(int i)
     icon_t icon = i == SHORTCUT_TRASH && trash_filled ? ICON_TRASH_FULL : shortcuts[i].icon;
     icon_draw(&back, r.x + (r.w - 48) / 2, r.y + 8, 48, icon);
     int x = r.x + (r.w - ui_text_width(shortcuts[i].label, false)) / 2;
-    ui_text(&back, x + 1, r.y + 61, shortcuts[i].label, RGB(10, 20, 36), false);
+    /* dunkel umrandet: Das bleibt auch auf hellen Bildern lesbar */
+    for (int edge = 0; edge < 9; edge++) {
+        if (edge != 4)
+            ui_text(&back, x + edge % 3 - 1, r.y + 59 + edge / 3, shortcuts[i].label,
+                    RGB(10, 20, 36), false);
+    }
     ui_text(&back, x, r.y + 60, shortcuts[i].label, RGB(255, 255, 255), false);
 }
 
 /* --- Bild zusammensetzen ---------------------------------------------------------- */
 
+/* Das eigene Hintergrundbild gehört dem Oberflächen-Task; ein neues wartet, bis er es abholt. */
+static image_t *picture, *next_picture;
+static volatile bool picture_waiting;
+
+static void take_picture(void)
+{
+    if (!picture_waiting)
+        return;
+    image_t *old = picture;
+    uint64_t flags = irq_save();
+    picture = next_picture;
+    next_picture = NULL;
+    picture_waiting = false;
+    irq_restore(flags);
+    image_free(old);
+    add_dirty(rect_make(0, 0, screen.width, screen.height));
+}
+
 static void draw_desktop(void)
 {
-    gfx_gradient(&back, 0, 0, screen.width, screen.height - TASKBAR_H,
-                 C_DESKTOP_TOP, C_DESKTOP_BOTTOM);
+    if (picture) {
+        surface_t image;
+        surface_init(&image, picture->pixels, picture->width, picture->height, picture->width);
+        gfx_blit(&back, 0, 0, &image);
+        return;
+    }
+    const backdrop_t *drop = &backdrops[setting(SET_BACKDROP)];
+    gfx_gradient(&back, 0, 0, screen.width, screen.height - TASKBAR_H, drop->top, drop->bottom);
 
     const char *mark = OS_NAME;
     if (font_available()) {
@@ -1214,7 +1242,7 @@ static void draw_desktop(void)
                              w + 8, size + 16);
         if (!rect_empty(rect_intersect(r, back.clip)))
             font_draw(&back, r.x, r.y + size, mark, strlen(mark), size, FONT_BOLD,
-                      C_WATERMARK);
+                      drop->mark);
         return;
     }
     int scale = 4;
@@ -1223,7 +1251,7 @@ static void draw_desktop(void)
                          screen.height - TASKBAR_H - FONT_H * scale - 16, w,
                          FONT_H * scale);
     if (!rect_empty(rect_intersect(r, back.clip)))
-        gfx_text_scaled(&back, r.x, r.y, mark, C_WATERMARK, scale);
+        gfx_text_scaled(&back, r.x, r.y, mark, drop->mark, scale);
 }
 
 static void draw_window(const window_t *w, bool active)
@@ -1603,7 +1631,7 @@ static void caption_command(window_t *w, int which)
 
 enum { WINDOW_RESTORE = 1, WINDOW_MINIMIZE, WINDOW_MAXIMIZE, WINDOW_CLOSE };
 enum { DESKTOP_OPEN = 1, DESKTOP_EMPTY_TRASH, DESKTOP_FILES, DESKTOP_EDITOR, DESKTOP_TERMINAL,
-       DESKTOP_SHOW, DESKTOP_MONITOR, DESKTOP_ABOUT };
+       DESKTOP_SHOW, DESKTOP_MONITOR, DESKTOP_ABOUT, DESKTOP_BACKDROP, DESKTOP_SETTINGS };
 
 static void show_window_menu(window_t *w)
 {
@@ -1660,10 +1688,14 @@ static void show_desktop_menu(void)
         { top_window() ? "Desktop anzeigen" : "Fenster wieder anzeigen", "Win+D", DESKTOP_SHOW,
           window_count == 0 },
         { NULL, NULL, 0, false },
+        { "Hintergrund ändern", NULL, DESKTOP_BACKDROP, false },
+        { "Einstellungen", "Win+I", DESKTOP_SETTINGS, false },
+        { NULL, NULL, 0, false },
         { "Systemmonitor", "F2", DESKTOP_MONITOR, false },
         { "Über HelloOS", "F4", DESKTOP_ABOUT, false },
     };
-    popup_show(FOR_DESKTOP, NULL, mouse_x, mouse_y, items, 8);
+    popup_show(FOR_DESKTOP, NULL, mouse_x, mouse_y, items,
+               (int)(sizeof(items) / sizeof(items[0])));
 }
 
 static void desktop_command(int id)
@@ -1677,6 +1709,8 @@ static void desktop_command(int id)
     case DESKTOP_SHOW:        show_desktop(); break;
     case DESKTOP_MONITOR:     gui_launch("monitor"); break;
     case DESKTOP_ABOUT:       gui_launch("info"); break;
+    case DESKTOP_BACKDROP:    gui_launch_with("einstellungen", "darstellung"); break;
+    case DESKTOP_SETTINGS:    gui_launch("einstellungen"); break;
     }
 }
 
@@ -1774,6 +1808,10 @@ static void taskbar_click(void)
         add_dirty(taskbar_rect());
         return;
     }
+    if (rect_contains(clock_rect(), mouse_x, mouse_y)) {
+        gui_launch_with("einstellungen", "uhrzeit");
+        return;
+    }
     window_t *w = window_button_at(mouse_x, mouse_y);
     if (w && w == focused_window())
         minimize_window(w, false);      /* liegt schon vorn: weglegen */
@@ -1811,7 +1849,7 @@ static void count_click(void)
 {
     uint64_t now = time_ms();
     int dx = mouse_x - click_x, dy = mouse_y - click_y;
-    bool again = click_time && now - click_time < DOUBLE_CLICK && dx * dx + dy * dy <= 25;
+    bool again = click_time && now - click_time < (uint64_t)setting(SET_DOUBLE_CLICK) && dx * dx + dy * dy <= 25;
     click_count = again ? click_count % 2 + 1 : 1;
     click_time = now;
     click_x = mouse_x;
@@ -1880,6 +1918,8 @@ static void right_pressed(void)
         window_t *w = window_button_at(mouse_x, mouse_y);
         if (w)
             show_window_menu(w);
+        else if (rect_contains(volume_rect(), mouse_x, mouse_y))
+            gui_launch_with("einstellungen", "ton");
         return;
     }
     window_t *w = window_at(mouse_x, mouse_y);
@@ -2042,6 +2082,29 @@ static void handle_mouse(int dx, int dy, int buttons)
     update_hover();
 }
 
+/* Das eingestellte Tempo; Bruchteile eines Pixels gehen nicht verloren. */
+static int at_speed(int delta, int *rest)
+{
+    static const int percent[] = { 25, 40, 60, 80, 100, 130, 170, 230, 300 };
+    int total = delta * percent[setting(SET_MOUSE_SPEED) - 1] + *rest;
+    *rest = total % 100;
+    return total / 100;
+}
+
+/* Vertauschte Maustasten - umgestellt wird nie, während eine gedrückt ist. */
+static int user_buttons(int pressed)
+{
+    static int before;
+    static bool swapped;
+    if (!before)
+        swapped = setting(SET_MOUSE_SWAP);
+    before = pressed;
+    if (!swapped)
+        return pressed;
+    return (pressed & ~(MOUSE_LEFT | MOUSE_RIGHT)) | (pressed & MOUSE_LEFT ? MOUSE_RIGHT : 0) |
+           (pressed & MOUSE_RIGHT ? MOUSE_LEFT : 0);
+}
+
 /* --- Tastatur --- */
 
 static void desktop_key(int key)
@@ -2071,6 +2134,8 @@ static void super_key(int key)
         show_desktop();
     else if (key == 'e' || key == 'E')
         gui_launch("dateien");
+    else if (key == 'i' || key == 'I')
+        gui_launch("einstellungen");
     else if (w && key == KEY_UP)
         place_window(w, PLACE_MAXIMIZED);
     else if (w && key == KEY_DOWN && w->place != PLACE_FREE)
@@ -2218,12 +2283,14 @@ static void gui_task(void *arg)
             if (ev.type == RAW_KEY) {
                 handle_key(ev.a, ev.b);
             } else if (ev.type == RAW_MOUSE) {
-                handle_mouse(ev.a, ev.b, ev.c);
+                static int rest_x, rest_y;
+                handle_mouse(at_speed(ev.a, &rest_x), at_speed(ev.b, &rest_y),
+                             user_buttons(ev.c));
             } else if (ev.type == RAW_POINTER) {
                 /* feste Position: als Bewegung vom jetzigen Ort dorthin */
                 int x = (int)((int64_t)ev.a * (screen.width - 1) / 65535);
                 int y = (int)((int64_t)ev.b * (screen.height - 1) / 65535);
-                handle_mouse(x - mouse_x, y - mouse_y, ev.c);
+                handle_mouse(x - mouse_x, y - mouse_y, user_buttons(ev.c));
             } else {
                 handle_wheel(ev.a);
             }
@@ -2232,6 +2299,7 @@ static void gui_task(void *arg)
         free_retired();
         update_clock();
         update_trash_icon();
+        take_picture();
 
         /* Geänderte Bereiche übernehmen und neu zeichnen */
         rect_t todo[MAX_DIRTY];
@@ -2327,6 +2395,7 @@ bool gui_launch_with(const char *app, const char *argument)
         { "diagnose", "diagnose", diagnose_app },
         { "dateien", "explorer", explorer_app },
         { "bilder", "bilder", viewer_app },
+        { "einstellungen", "einstellungen", settings_app },
     };
 
     if (!running)
@@ -2403,6 +2472,27 @@ void gui_refresh_taskbar(void)
 {
     if (running)
         add_dirty(taskbar_rect());
+}
+
+void gui_refresh_desktop(void)
+{
+    if (running)
+        add_dirty(rect_make(0, 0, screen.width, screen.height));
+}
+
+void gui_set_picture(image_t *image)
+{
+    if (!running) {
+        image_free(image);
+        return;
+    }
+    uint64_t flags = irq_save();
+    image_t *unused = next_picture;     /* das vorige wurde nicht einmal abgeholt */
+    next_picture = image;
+    picture_waiting = true;
+    irq_restore(flags);
+    image_free(unused);
+    wake_gui();
 }
 
 bool gui_available(void)

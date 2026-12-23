@@ -10,7 +10,9 @@
 
 static uint64_t tsc_start;
 static uint64_t tsc_per_ms = 1;
-static uint64_t boot_seconds;           /* Uhrzeit beim Start, ab 1.1.1970 */
+static uint64_t boot_seconds;           /* Uhr des Rechners beim Start, ab 1.1.1970 */
+static bool clock_utc;                  /* sie läuft in Weltzeit */
+static int clock_shift;                 /* Korrektur in Sekunden */
 
 /* Tage seit dem 1.1.1970 für ein Datum (gregorianischer Kalender). */
 static int64_t days_from_date(int64_t y, unsigned m, unsigned d)
@@ -77,9 +79,31 @@ void time_delay_ms(uint32_t ms)
     time_delay_us(ms * 1000);
 }
 
-void time_now(datetime_t *out)
+/* --- Uhrzeit ------------------------------------------------------------------------- */
+
+void time_set_clock(bool utc, int shift_minutes)
 {
-    uint64_t seconds = boot_seconds + time_ms() / 1000;
+    clock_utc = utc;
+    clock_shift = shift_minutes * 60;
+}
+
+/* 1 Uhr Weltzeit am letzten Sonntag eines Monats mit 31 Tagen */
+static uint64_t last_sunday(int year, unsigned month)
+{
+    int64_t day = days_from_date(year, month, 31);
+    day -= (day + 4) % 7;               /* der 1.1.1970 war ein Donnerstag */
+    return (uint64_t)day * 86400 + 3600;
+}
+
+bool time_is_summer(uint64_t utc_seconds)
+{
+    datetime_t date;
+    time_split(utc_seconds, &date);
+    return utc_seconds >= last_sunday(date.year, 3) && utc_seconds < last_sunday(date.year, 10);
+}
+
+void time_split(uint64_t seconds, datetime_t *out)
+{
     date_from_days((int64_t)(seconds / 86400), out);
     uint32_t rest = (uint32_t)(seconds % 86400);
     out->hour = (uint8_t)(rest / 3600);
@@ -87,7 +111,18 @@ void time_now(datetime_t *out)
     out->second = (uint8_t)(rest % 60);
 }
 
+/* Ortszeit in Millisekunden seit dem 1.1.1970 */
 uint64_t time_epoch_ms(void)
 {
-    return boot_seconds * 1000 + time_ms();
+    int64_t ms = (int64_t)(boot_seconds * 1000 + time_ms()) + (int64_t)clock_shift * 1000;
+    if (ms < 0)
+        ms = 0;
+    if (clock_utc)
+        ms += time_is_summer((uint64_t)ms / 1000) ? 7200000 : 3600000;
+    return (uint64_t)ms;
+}
+
+void time_now(datetime_t *out)
+{
+    time_split(time_epoch_ms() / 1000, out);
 }

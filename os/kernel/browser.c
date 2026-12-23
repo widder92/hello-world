@@ -1508,9 +1508,13 @@ static void save_download(browser_t *b, const char *url, const http_response_t *
     }
     memcpy(name, base, n);
     name[n] = '\0';
-    int err = fs_write(name, response->body, response->length, false);
+    /* Heißt schon ein Ordner so, soll der Download daran nicht scheitern. */
+    char path[FS_PATH_MAX];
+    if (!fs_is_folder(name) || !fs_unique_path(name, false, path))
+        strlcpy(path, name, sizeof(path));
+    int err = fs_write(path, response->body, response->length, false);
     if (err == FS_OK)
-        set_status(b, false, "Keine Webseite - gespeichert als %s (%zu Bytes)", name,
+        set_status(b, false, "Keine Webseite - gespeichert als %s (%zu Bytes)", path,
                    response->length);
     else
         set_status(b, true, "Keine Webseite, und Speichern als %s ging nicht: %s", name,

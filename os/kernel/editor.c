@@ -10,6 +10,7 @@
 #include "fs.h"
 #include "gui.h"
 #include "input.h"
+#include "listing.h"
 #include "memory.h"
 #include "sound.h"
 #include "string.h"
@@ -24,6 +25,8 @@
 #define C_STATUS_TXT RGB(226, 230, 238)
 #define C_WARN       RGB(255, 214, 102)
 #define C_LINK       RGB(48, 104, 196)
+#define C_MUTED      RGB(120, 124, 134)
+#define C_SELECTED   RGB(210, 226, 250)
 
 typedef enum {
     MODE_EDIT,
@@ -34,13 +37,19 @@ typedef enum {
 typedef struct {
     window_t *window;
     int width, text_height;             /* Fläche des Textfelds in Pixeln */
-    char name[FS_NAME_MAX];
+    char path[FS_PATH_MAX];
     textedit_t edit;
     bool crlf;                          /* Datei hatte Windows-Zeilenenden */
     edit_mode_t mode;
-    char input[FS_NAME_MAX];
+
+    /* Beim Öffnen: der gezeigte Ordner, sein Inhalt und was als Name getippt ist */
+    char folder[FS_PATH_MAX];
+    listed_t *items;                    /* FS_MAX_FILES Plätze, solange die Liste offen ist */
+    int item_count, selected, top;      /* selected -1: nichts */
+    char input[FS_PATH_MAX];
     size_t input_len;
-    char message[96];
+
+    char message[200];
     bool warning;
 } editor_t;
 
@@ -62,12 +71,27 @@ static bool continuation(char c)
 
 /* --- Laden und Speichern ---------------------------------------------------------------- */
 
-/* Öffnet die Datei; gibt es sie noch nicht, beginnt eine leere mit diesem Namen. */
-static void open_file(editor_t *e, const char *name)
+static void set_path(editor_t *e, const char *path)
 {
-    char *data;
+    strlcpy(e->path, path, sizeof(e->path));
+    window_set_title(e->window, fs_base_name(e->path));
+}
+
+static void show_folder(editor_t *e, const char *folder);
+
+/* Öffnet die Datei; gibt es sie noch nicht, beginnt eine leere mit diesem Namen. */
+static void open_file(editor_t *e, const char *path)
+{
+    char *data, folder[FS_PATH_MAX];
     size_t size;
-    int err = fs_read(name, &data, &size);
+    if (fs_is_folder(path)) {
+        show_folder(e, path);
+        return;
+    }
+    int err = fs_read(path, &data, &size);
+    fs_parent(path, folder);
+    if (err == FS_ERR_NOT_FOUND && !fs_is_folder(folder))
+        err = FS_ERR_NO_FOLDER;
 
     if (err == FS_ERR_NOT_FOUND) {
         data = kmalloc(1);
@@ -87,7 +111,9 @@ static void open_file(editor_t *e, const char *name)
         }
     }
     if (err != FS_OK) {
-        set_message(e, true, fs_error_text(err));
+        char text[80];
+        ksnprintf(text, sizeof(text), "Das geht nicht: %s", fs_error_text(err));
+        set_message(e, true, text);
         return;
     }
 
@@ -104,13 +130,35 @@ static void open_file(editor_t *e, const char *name)
 
     textedit_adopt(&e->edit, data, out, size + 1);
     /* Der Name bleibt so geschrieben, wie er schon gespeichert ist. */
-    const file_t *existing = fs_find(name);
-    strlcpy(e->name, existing ? existing->name : name, sizeof(e->name));
+    const file_t *existing = fs_find(path);
+    set_path(e, existing ? existing->path : path);
     e->mode = MODE_EDIT;
+    kfree(e->items);
+    e->items = NULL;
+}
+
+/*
+ * Schreibt die Datei. Hat jemand inzwischen ihren Ordner gelöscht oder
+ * umbenannt, soll der Text trotzdem nicht verloren gehen: Dann kommt sie auf
+ * die oberste Ebene, unter einem freien Namen.
+ */
+static int write_text(editor_t *e, const char *text, size_t len, bool *elsewhere)
+{
+    char path[FS_PATH_MAX];
+    int err = fs_write(e->path, text, len, false);
+    *elsewhere = false;
+    if (err == FS_ERR_NO_FOLDER && fs_unique_path(fs_base_name(e->path), false, path)) {
+        err = fs_write(path, text, len, false);
+        *elsewhere = err == FS_OK;
+        if (*elsewhere)
+            set_path(e, path);
+    }
+    return err;
 }
 
 static bool save_file(editor_t *e)
 {
+    bool elsewhere;
     const textedit_t *t = &e->edit;
     int err;
     if (e->crlf) {
@@ -128,21 +176,23 @@ static bool save_file(editor_t *e)
                 out[n++] = '\r';
             out[n++] = t->text[i];
         }
-        err = fs_write(e->name, out, n, false);
+        err = write_text(e, out, n, &elsewhere);
         kfree(out);
     } else {
-        err = fs_write(e->name, t->text, t->len, false);
+        err = write_text(e, t->text, t->len, &elsewhere);
     }
     if (err != FS_OK) {
-        char text[96];
+        char text[128];
         ksnprintf(text, sizeof(text), "Speichern fehlgeschlagen: %s", fs_error_text(err));
         set_message(e, true, text);
         sound_play(SOUND_ERROR);
         return false;
     }
     e->edit.modified = false;
-    const file_t *f = fs_find(e->name);
-    if (f && f->saved)
+    const file_t *f = fs_find(e->path);
+    if (elsewhere)
+        set_message(e, true, "Den Ordner gibt es nicht mehr - liegt jetzt bei den eigenen Dateien");
+    else if (f && f->saved)
         set_message(e, false, "Gespeichert und auf dem Datenträger gesichert");
     else
         set_message(e, true, "Gespeichert - aber nur im Arbeitsspeicher, kein Datenträger");
@@ -151,41 +201,106 @@ static bool save_file(editor_t *e)
 
 /* --- Zeichnen -------------------------------------------------------------------------- */
 
-/* Die Liste zum Öffnen: alle Dateien, in Spalten. */
-#define LIST_Y       64
-#define LIST_COLUMN  (WIDTH / 2 - 16)
-#define LIST_ROWS    ((TEXT_H - LIST_Y - 8) / LINE_H)
+/* Die Liste zum Öffnen: der Inhalt eines Ordners; ganz oben geht es eine Ebene höher. */
+#define LIST_Y       66
+#define LIST_ROWS    ((TEXT_H - LIST_Y - 6) / LINE_H)
 
-static rect_t list_rect(const editor_t *e, int shown)
+static int parent_row(const editor_t *e)
 {
-    return rect_make(20 + (shown / LIST_ROWS) * LIST_COLUMN,
-                     LIST_Y + (shown % LIST_ROWS) * LINE_H, LIST_COLUMN - 12, LINE_H);
+    return *e->folder ? 1 : 0;
+}
+
+static int list_count(const editor_t *e)
+{
+    return e->item_count + parent_row(e);
+}
+
+static void reveal(editor_t *e)
+{
+    int max = list_count(e) - LIST_ROWS;
+    if (e->selected >= 0 && e->selected < e->top)
+        e->top = e->selected;
+    if (e->selected >= e->top + LIST_ROWS)
+        e->top = e->selected - LIST_ROWS + 1;
+    e->top = e->top > max ? max : e->top;
+    e->top = e->top < 0 ? 0 : e->top;
+}
+
+/* Zeigt diesen Ordner zur Auswahl. */
+static void show_folder(editor_t *e, const char *folder)
+{
+    char path[FS_PATH_MAX];
+    const file_t *f = fs_find(folder);
+    strlcpy(path, f ? f->path : "", sizeof(path));
+    if (!e->items)
+        e->items = kmalloc(FS_MAX_FILES * sizeof(listed_t));
+    strlcpy(e->folder, path, sizeof(e->folder));
+    e->item_count = e->items ? list_folder(e->folder, false, SORT_NAME, false, e->items,
+                                           FS_MAX_FILES) : 0;
+    e->mode = MODE_OPEN;
+    e->selected = -1;
+    e->top = 0;
+    e->input[0] = '\0';
+    e->input_len = 0;
+    set_message(e, false, "");
+}
+
+/* Öffnet, was in dieser Zeile der Liste steht. */
+static void open_row(editor_t *e, int row)
+{
+    char path[FS_PATH_MAX];
+    int i = row - parent_row(e);
+    if (i < 0) {
+        fs_parent(e->folder, path);
+        show_folder(e, path);
+    } else if (i < e->item_count && fs_join(e->folder, e->items[i].name, path)) {
+        open_file(e, path);
+    }
+}
+
+static rect_t list_rect(const editor_t *e, int row)
+{
+    return rect_make(12, LIST_Y + (row - e->top) * LINE_H, WIDTH - 24, LINE_H);
 }
 
 static void draw_open(editor_t *e, surface_t *s)
 {
-    char line[160];
+    char line[FS_PATH_MAX + 32], size[24];
 
     gfx_fill(s, 0, 0, WIDTH, TEXT_H, C_BACKGROUND);
-    gfx_text(s, 20, 14, "Datei öffnen oder neu anlegen", C_TEXT, true);
+    ksnprintf(line, sizeof(line), "Datei öffnen oder neu anlegen in: %s",
+              *e->folder ? e->folder : "Eigene Dateien");
+    gfx_text(s, 20, 12, line, C_TEXT, true);
     ksnprintf(line, sizeof(line), "Name: %s", e->input);
     int x = gfx_text(s, 20, 36, line, C_TEXT, false);
     gfx_fill(s, x + 1, 36, 2, FONT_H, C_TEXT);
 
-    int shown = 0;
-    for (int i = 0; i < FS_MAX_FILES && shown < 2 * LIST_ROWS; i++) {
-        const file_t *f = fs_entry(i);
-        if (!f)
-            continue;
-        rect_t r = list_rect(e, shown++);
-        gfx_text(s, r.x, r.y, f->name, C_LINK, false);
+    for (int row = e->top; row < list_count(e) && row < e->top + LIST_ROWS; row++) {
+        rect_t r = list_rect(e, row);
+        const listed_t *item = row < parent_row(e) ? NULL : &e->items[row - parent_row(e)];
+        if (row == e->selected)
+            gfx_fill(s, r.x, r.y, r.w, r.h, C_SELECTED);
+        icon_draw(s, r.x + 6, r.y + (LINE_H - 16) / 2, 16, item ? item->type->icon : ICON_FOLDER);
+        gfx_text(s, r.x + 30, r.y + (LINE_H - FONT_H) / 2, item ? item->name : "..", C_LINK, false);
+        strlcpy(size, "eine Ebene höher", sizeof(size));
+        if (item)
+            format_listed_size(item, size, sizeof(size));
+        int size_x = r.x + r.w - 8 - gfx_text_width(size);
+        gfx_fill(s, size_x - 8, r.y, r.w - (size_x - 8 - r.x), r.h,
+                 row == e->selected ? C_SELECTED : C_BACKGROUND);
+        gfx_text(s, size_x, r.y + (LINE_H - FONT_H) / 2, size, C_MUTED, false);
+    }
+    if (list_count(e) > LIST_ROWS) {
+        ksnprintf(line, sizeof(line), "%d bis %d von %d", e->top + 1, e->top + LIST_ROWS,
+                  list_count(e));
+        gfx_text(s, WIDTH - 20 - gfx_text_width(line), 36, line, C_MUTED, false);
     }
 }
 
 static void draw(editor_t *e)
 {
     surface_t *s = window_surface(e->window);
-    char status[200];
+    char status[FS_PATH_MAX + 64];
 
     if (e->mode == MODE_OPEN) {
         draw_open(e, s);
@@ -203,12 +318,12 @@ static void draw(editor_t *e)
     } else if (e->mode == MODE_OPEN) {
         gfx_text(s, 8, TEXT_H + 5,
                  e->message[0] ? e->message
-                               : "Namen tippen oder Datei anklicken   Enter öffnen   Esc zurück",
+                               : "Namen tippen, anklicken oder Pfeiltasten   Enter öffnen   Esc zurück",
                  e->message[0] && e->warning ? C_WARN : C_STATUS_TXT, false);
     } else {
         int line, column;
         textedit_position(&e->edit, &line, &column);
-        ksnprintf(status, sizeof(status), "%s%s   Zeile %d, Spalte %d", e->name,
+        ksnprintf(status, sizeof(status), "%s%s   Zeile %d, Spalte %d", e->path,
                   e->edit.modified ? " *" : "", line, column);
         int x = gfx_text(s, 8, TEXT_H + 5, status, C_STATUS_TXT, true);
         const char *hint = e->message[0] ? e->message
@@ -225,10 +340,9 @@ static void draw(editor_t *e)
 
 static void start_open(editor_t *e)
 {
-    e->mode = MODE_OPEN;
-    e->input[0] = '\0';
-    e->input_len = 0;
-    set_message(e, false, "");
+    char folder[FS_PATH_MAX];
+    fs_parent(e->path, folder);         /* dort, wo die Datei liegt */
+    show_folder(e, folder);
 }
 
 /* true: Das Fenster soll geschlossen werden. */
@@ -238,20 +352,34 @@ static bool key_open(editor_t *e, int key)
         if (!e->edit.text)
             return true;                /* es war noch gar nichts geöffnet */
         e->mode = MODE_EDIT;
+        kfree(e->items);
+        e->items = NULL;
         set_message(e, false, "");
     } else if (key == '\n') {
-        if (e->input_len > 0) {
-            open_file(e, e->input);
-            if (e->mode == MODE_OPEN && !e->message[0])
-                set_message(e, true, "Dieser Name geht nicht");
-        }
+        char path[FS_PATH_MAX];
+        if (e->input_len == 0 && e->selected >= 0)
+            open_row(e, e->selected);
+        else if (e->input_len > 0 && fs_resolve(e->folder, e->input, path))
+            open_file(e, path);
+        else if (e->input_len > 0)
+            set_message(e, true, "Der Pfad ist zu lang");
+    } else if (key >= KEY_UP) {
+        int page = LIST_ROWS - 1, count = list_count(e), to = e->selected;
+        to = key == KEY_UP ? to - 1 : key == KEY_DOWN ? to + 1 : key == KEY_PAGE_UP ? to - page
+             : key == KEY_PAGE_DOWN ? to + page : key == KEY_HOME ? 0
+             : key == KEY_END ? count - 1 : to;
+        if (to != e->selected && count > 0)
+            e->selected = to < 0 ? 0 : to >= count ? count - 1 : to;
+        reveal(e);
+    } else if (key == '\b' && e->input_len == 0 && *e->folder) {
+        open_row(e, 0);                 /* eine Ebene höher */
     } else if (key == '\b') {
         while (e->input_len > 0 && continuation(e->input[e->input_len - 1]))
             e->input_len--;
         if (e->input_len > 0)
             e->input_len--;
         e->input[e->input_len] = '\0';
-    } else if (key > 32 && key < 0x800 && key != 127 &&
+    } else if (key >= 32 && key < 0x800 && key != 127 &&
                e->input_len + 3 < sizeof(e->input)) {
         if (key < 0x80) {
             e->input[e->input_len++] = (char)key;
@@ -281,15 +409,9 @@ static void key_edit(editor_t *e, int key, int mods)
 
 static void click_open(editor_t *e, int x, int y)
 {
-    int shown = 0;
-    for (int i = 0; i < FS_MAX_FILES && shown < 2 * LIST_ROWS; i++) {
-        const file_t *f = fs_entry(i);
-        if (!f)
-            continue;
-        if (rect_contains(list_rect(e, shown++), x, y)) {
-            char name[FS_NAME_MAX];
-            strlcpy(name, f->name, sizeof(name));
-            open_file(e, name);
+    for (int row = e->top; row < list_count(e) && row < e->top + LIST_ROWS; row++) {
+        if (rect_contains(list_rect(e, row), x, y)) {
+            open_row(e, row);
             return;
         }
     }
@@ -297,7 +419,7 @@ static void click_open(editor_t *e, int x, int y)
 
 void editor_app(void *arg)
 {
-    char *name = arg;                   /* Dateiname (kmalloc) oder NULL */
+    char *path = arg;                   /* Pfad der Datei (kmalloc) oder NULL */
     editor_t *e = kzalloc(sizeof(*e));
     if (e) {
         textedit_init(&e->edit, COLS, ROWS);
@@ -311,18 +433,18 @@ void editor_app(void *arg)
     }
     if (!e || !e->window) {
         kfree(e);
-        kfree(name);
+        kfree(path);
         return;
     }
 
     start_open(e);
-    if (name && *name) {
-        open_file(e, name);
-        if (e->mode == MODE_OPEN)       /* ließ sich nicht öffnen: Name vorbelegen */
-            strlcpy(e->input, name, sizeof(e->input));
+    if (path && *path) {
+        open_file(e, path);
+        if (e->mode == MODE_OPEN && !fs_is_folder(path))
+            strlcpy(e->input, path, sizeof(e->input));  /* ließ sich nicht öffnen: vorbelegen */
         e->input_len = strlen(e->input);
     }
-    kfree(name);
+    kfree(path);
 
     for (bool running = true; running; ) {
         draw(e);
@@ -337,6 +459,8 @@ void editor_app(void *arg)
                 e->text_height = ev.y - STATUS_H;
                 textedit_resize(&e->edit, (ev.x - fixed) / FONT_W,
                                 (e->text_height - 8) / LINE_H);
+                if (e->mode == MODE_OPEN)
+                    reveal(e);
             }
         } else if (ev.type == EV_CLOSE) {
             if (e->edit.modified && e->mode != MODE_UNSAVED) {
@@ -363,6 +487,11 @@ void editor_app(void *arg)
             int steps = ev.y > 0 ? ev.y : -ev.y;
             for (int i = 0; i < 3 * steps && i < 60; i++)
                 key_edit(e, ev.y > 0 ? KEY_UP : KEY_DOWN, 0);
+        } else if (ev.type == EV_SCROLL && e->mode == MODE_OPEN) {
+            int max = list_count(e) - LIST_ROWS;
+            e->top -= ev.y * 3;
+            e->top = e->top > max ? max : e->top;
+            e->top = e->top < 0 ? 0 : e->top;
         } else if (ev.type == EV_MOUSE_DOWN && e->mode == MODE_EDIT) {
             if (ev.y < TEXT_H)
                 textedit_click(&e->edit, ev.x - (WIDTH - textedit_width(&e->edit, false)),
@@ -375,5 +504,6 @@ void editor_app(void *arg)
 
     window_destroy(e->window);
     textedit_free(&e->edit);
+    kfree(e->items);
     kfree(e);
 }

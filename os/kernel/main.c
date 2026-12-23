@@ -19,6 +19,7 @@
 #include "serial.h"
 #include "shell.h"
 #include "disk.h"
+#include "settings.h"
 #include "sound.h"
 #include "storage.h"
 #include "task.h"
@@ -74,6 +75,7 @@ void kmain(void *unused)
     nvme_init();
     ahci_init();
     storage_init();
+    settings_init();
     net_init();
     update_init();
     sound_init();

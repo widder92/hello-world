@@ -10,6 +10,7 @@
 
 #include "gfx.h"
 #include "icons.h"
+#include "image.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -49,6 +50,14 @@ void gui_screen_size(int *width, int *height);
 
 /* Taskleiste neu zeichnen (z. B. wenn ein Update bereitliegt). */
 void gui_refresh_taskbar(void);
+
+/* Den Desktop neu zeichnen - der Farbverlauf ist ein anderer. */
+void gui_refresh_desktop(void);
+/*
+ * Ein Bild in der Größe des Bildschirms als Hintergrund; es gehört danach der
+ * Oberfläche. NULL: wieder der Farbverlauf aus den Einstellungen.
+ */
+void gui_set_picture(image_t *image);
 
 /* Fehlermeldung direkt auf den Bildschirm - funktioniert auch ohne Tasks. */
 void gui_panic_screen(const char *text);

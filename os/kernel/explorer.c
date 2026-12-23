@@ -1,18 +1,20 @@
 /*
- * Dateien: der Dateimanager. Zeigt die eigenen Dateien oder den Papierkorb
- * als Liste; Öffnen, Anlegen, Umbenennen, Kopieren, Löschen, Zurückholen.
+ * Dateien: der Dateimanager. Zeigt einen Ordner oder den Papierkorb als Liste;
+ * Öffnen, Anlegen, Umbenennen, Kopieren, Verschieben (auch durch Ziehen mit
+ * der Maus), Löschen, Zurückholen.
  *
  * Die Liste ist eine Kopie der Dateiverwaltung (fs.h). Ändert ein anderes
  * Programm etwas, fällt das an fs_generation() auf und sie wird neu gelesen.
  */
 #include "apps.h"
 #include "console.h"
-#include "filetype.h"
 #include "font.h"
 #include "fs.h"
 #include "gui.h"
 #include "input.h"
+#include "listing.h"
 #include "memory.h"
+#include "settings.h"
 #include "sound.h"
 #include "storage.h"
 #include "string.h"
@@ -22,7 +24,10 @@
 #define MIN_W        640
 #define MIN_H        300
 #define TOOLBAR_H    46
-#define SIDEBAR_W    176
+#define PATH_H       34
+#define TOP_H        (TOOLBAR_H + PATH_H)
+#define SIDEBAR_W    184
+#define PLACE_ROW    32          /* Zeilenhöhe in der Seitenleiste */
 #define HEADER_H     28
 #define ROW_H        28
 #define STATUS_H     28
@@ -31,6 +36,9 @@
 #define SIZE_W       92
 #define STATE_W      112
 #define WIDE_LIST    540         /* ab hier ist Platz für die Spalte "Art" */
+#define DRAG_START   6           /* erst ab so vielen Pixeln wird aus einem Klick ein Ziehen */
+#define PLACES_MAX   24          /* so viele Ordner kennt die Seitenleiste höchstens */
+#define CRUMBS_MAX   12
 
 #define C_BACKGROUND RGB(255, 255, 255)
 #define C_PANEL      RGB(244, 246, 250)
@@ -44,27 +52,23 @@
 #define C_ERROR      RGB(188, 44, 44)
 
 typedef enum { MODE_LIST, MODE_RENAME, MODE_CONFIRM } explorer_mode_t;
-typedef enum { SORT_NAME, SORT_TYPE, SORT_SIZE } sort_t;
 
 /* Nummern für Knöpfe, Kontextmenü und Tasten */
 enum {
-    CMD_NONE, CMD_OPEN, CMD_EDIT, CMD_NEW, CMD_RENAME, CMD_COPY, CMD_PASTE, CMD_DUPLICATE,
-    CMD_TRASH, CMD_PURGE, CMD_RESTORE, CMD_EMPTY,
+    CMD_NONE, CMD_OPEN, CMD_OPEN_WINDOW, CMD_EDIT, CMD_WALLPAPER, CMD_NEW, CMD_NEW_FOLDER,
+    CMD_RENAME, CMD_CUT, CMD_COPY, CMD_PASTE, CMD_DUPLICATE, CMD_TRASH, CMD_PURGE,
+    CMD_RESTORE, CMD_EMPTY, CMD_UP,
 };
-
-typedef struct {
-    char name[FS_NAME_MAX];
-    size_t size;
-    bool saved, builtin;
-    const file_type_t *type;
-} item_t;
 
 typedef struct {
     window_t *window;
     int width, height;
     bool trash;                         /* gezeigt wird der Papierkorb */
-    item_t *items;                      /* FS_MAX_FILES Plätze */
-    int count, own_count, trash_count;
+    char folder[FS_PATH_MAX];           /* sonst dieser Ordner */
+    listed_t *items;                    /* FS_MAX_FILES Plätze */
+    int count, trash_count;
+    char places[PLACES_MAX][FS_NAME_MAX];       /* Ordner der obersten Ebene, für die Seitenleiste */
+    int place_count;
     uint32_t generation;                /* Stand, den die Liste zeigt */
     int selected;                       /* -1: nichts */
     int top;                            /* erste sichtbare Zeile */
@@ -72,6 +76,8 @@ typedef struct {
     sort_t sort;
     bool descending;
     bool scrolling;                     /* der Rollbalken wird gezogen */
+    bool pressed, dragging;             /* Maustaste auf einer Zeile gedrückt; Zeile wird gezogen */
+    int press_x, press_y, drag_x, drag_y;
 
     explorer_mode_t mode;
     int confirm;                        /* worum es bei der Rückfrage geht: CMD_PURGE, CMD_EMPTY */
@@ -79,12 +85,15 @@ typedef struct {
     int input_len, cursor;
     int marked;                         /* so viele Bytes am Anfang ersetzt das nächste Zeichen */
 
-    char message[128];
+    char message[200];
     bool warning;
 } explorer_t;
 
-/* Die Zwischenablage gilt für alle Dateifenster; Inhalt ist der Name einer Datei. */
-static char clipboard[FS_NAME_MAX];
+/* Die Zwischenablage gilt für alle Dateifenster: der Pfad einer Datei oder eines Ordners. */
+static char clipboard[FS_PATH_MAX];
+static bool clipboard_cut;              /* ausgeschnitten: Einfügen verschiebt */
+
+static void draw(const explorer_t *e);
 
 static void say(explorer_t *e, bool warning, const char *text)
 {
@@ -101,23 +110,18 @@ static void say_error(explorer_t *e, const char *what, int error)
     say(e, true, text);
 }
 
-/* --- Liste ------------------------------------------------------------------------- */
-
-static int compare(const explorer_t *e, const item_t *a, const item_t *b)
+/* Vor etwas, das bei großen Ordnern dauern kann */
+static void say_busy(explorer_t *e, const char *text)
 {
-    int order = 0;
-    if (e->sort == SORT_SIZE)
-        order = a->size < b->size ? -1 : a->size > b->size;
-    else if (e->sort == SORT_TYPE)
-        order = strcmp(a->type->label, b->type->label);
-    if (order == 0)
-        order = file_name_compare(a->name, b->name);
-    return e->descending ? -order : order;
+    say(e, false, text);
+    draw(e);
 }
+
+/* --- Liste ------------------------------------------------------------------------- */
 
 static int list_rows(const explorer_t *e)
 {
-    int rows = (e->height - TOOLBAR_H - HEADER_H - STATUS_H) / ROW_H;
+    int rows = (e->height - TOP_H - HEADER_H - STATUS_H) / ROW_H;
     return rows < 1 ? 1 : rows;
 }
 
@@ -149,6 +153,13 @@ static void select_name(explorer_t *e, const char *name)
     reveal(e);
 }
 
+static void set_title(const explorer_t *e)
+{
+    window_set_title(e->window, e->trash ? "Papierkorb" : *e->folder ? fs_base_name(e->folder)
+                                                                     : "Dateien");
+    window_set_icon(e->window, e->trash ? ICON_TRASH : ICON_FOLDER);
+}
+
 /* Liest die Liste neu; markiert bleibt dieselbe Datei - ist sie weg, ihre Nachbarin. */
 static void refresh(explorer_t *e)
 {
@@ -158,23 +169,26 @@ static void refresh(explorer_t *e)
         strlcpy(name, e->items[before].name, sizeof(name));
 
     e->generation = fs_generation();
-    e->count = e->own_count = e->trash_count = 0;
-    for (int i = 0; i < FS_MAX_FILES; i++) {
-        const file_t *own = fs_entry(i), *gone = fs_trash_entry(i);
-        e->own_count += own != NULL;
-        e->trash_count += gone != NULL;
-        const file_t *f = e->trash ? gone : own;
-        if (!f)
-            continue;
-        item_t item = { .size = f->size, .saved = f->saved, .builtin = f->builtin };
-        strlcpy(item.name, f->name, sizeof(item.name));
-        item.type = file_type(item.name);
-        int k = e->count++;
-        for (; k > 0 && compare(e, &e->items[k - 1], &item) > 0; k--)
-            e->items[k] = e->items[k - 1];
-        e->items[k] = item;
+    if (!e->trash && !fs_is_folder(e->folder)) {
+        /* Der Ordner ist nicht mehr da: der nächste darüber, den es noch gibt */
+        while (!fs_is_folder(e->folder))
+            fs_parent(e->folder, e->folder);
+        set_title(e);
+        before = -1;
+        name[0] = '\0';
     }
 
+    /* Für die Seitenleiste zuerst die oberste Ebene - die Ordner stehen darin vorn. */
+    int top = list_folder("", false, SORT_NAME, false, e->items, FS_MAX_FILES);
+    e->place_count = 0;
+    for (int i = 0; i < top && e->items[i].folder && i < PLACES_MAX; i++)
+        strlcpy(e->places[e->place_count++], e->items[i].name, FS_NAME_MAX);
+    e->trash_count = 0;
+    for (int i = 0; i < FS_MAX_FILES; i++)
+        e->trash_count += fs_trash_entry(i) != NULL;
+
+    e->count = list_folder(e->trash ? "" : e->folder, e->trash, e->sort, e->descending,
+                           e->items, FS_MAX_FILES);
     select_name(e, name);
     if (e->selected < 0 && before >= 0)
         e->selected = before < e->count ? before : e->count - 1;
@@ -182,21 +196,44 @@ static void refresh(explorer_t *e)
     reveal(e);
 }
 
-static const item_t *current(const explorer_t *e)
+static const listed_t *current(const explorer_t *e)
 {
     return e->selected >= 0 && e->selected < e->count ? &e->items[e->selected] : NULL;
 }
 
-static void show_folder(explorer_t *e, bool trash)
+/* Der ganze Pfad dessen, was markiert ist (oder "") */
+static void current_path(const explorer_t *e, char *out)
 {
+    const listed_t *item = current(e);
+    out[0] = '\0';
+    if (item)
+        fs_join(e->trash ? "" : e->folder, item->name, out);
+}
+
+static void show_place(explorer_t *e, bool trash, const char *folder)
+{
+    char path[FS_PATH_MAX];
+    strlcpy(path, folder, sizeof(path));        /* folder kann aus e selbst stammen */
     e->trash = trash;
+    strlcpy(e->folder, path, sizeof(e->folder));
     e->selected = -1;
     e->top = 0;
     e->mode = MODE_LIST;
     say(e, false, "");
     refresh(e);
-    window_set_title(e->window, trash ? "Papierkorb" : "Dateien");
-    window_set_icon(e->window, trash ? ICON_TRASH : ICON_FOLDER);
+    set_title(e);
+}
+
+/* Eine Ebene höher; markiert ist dort der Ordner, aus dem man kommt. */
+static void go_up(explorer_t *e)
+{
+    char from[FS_NAME_MAX], parent[FS_PATH_MAX];
+    if (e->trash || !*e->folder)
+        return;
+    strlcpy(from, fs_base_name(e->folder), sizeof(from));
+    fs_parent(e->folder, parent);
+    show_place(e, false, parent);
+    select_name(e, from);
 }
 
 /* --- Lage der Teile ------------------------------------------------------------------ */
@@ -207,8 +244,8 @@ typedef struct {
 } tool_t;
 
 static const tool_t own_tools[] = {
-    { "Neu", CMD_NEW }, { "Öffnen", CMD_OPEN }, { "Umbenennen", CMD_RENAME },
-    { "Kopie anlegen", CMD_DUPLICATE }, { "Löschen", CMD_TRASH }, { NULL, 0 },
+    { "Neuer Ordner", CMD_NEW_FOLDER }, { "Neue Datei", CMD_NEW }, { "Öffnen", CMD_OPEN },
+    { "Umbenennen", CMD_RENAME }, { "Löschen", CMD_TRASH }, { NULL, 0 },
 };
 static const tool_t trash_tools[] = {
     { "Zurückholen", CMD_RESTORE }, { "Endgültig löschen", CMD_PURGE },
@@ -230,24 +267,96 @@ static rect_t tool_rect(const explorer_t *e, int i)
 
 static bool possible(const explorer_t *e, int command)
 {
-    if (command == CMD_NEW)
-        return true;
+    if (command == CMD_NEW || command == CMD_NEW_FOLDER)
+        return !e->trash;
     if (command == CMD_EMPTY)
         return e->trash_count > 0;
     if (command == CMD_PASTE)
-        return clipboard[0] != '\0';
+        return !e->trash && clipboard[0] != '\0';
+    if (command == CMD_UP)
+        return !e->trash && *e->folder;
     return current(e) != NULL;
 }
 
-static rect_t folder_rect(int i)
+static rect_t up_rect(void)
 {
-    return rect_make(6, TOOLBAR_H + 8 + i * 34, SIDEBAR_W - 12, 32);
+    return rect_make(8, TOOLBAR_H + 4, 72, PATH_H - 8);
+}
+
+/*
+ * Der Pfad als Reihe von Knöpfen, vom obersten Ordner bis zum gezeigten. Passt
+ * nicht alles hin, fehlen Ordner am Anfang; "..." führt zum letzten davon.
+ */
+typedef struct {
+    rect_t rect;
+    size_t length;                      /* so viele Bytes von e->folder sind sein Pfad */
+    char label[FS_NAME_MAX];
+} crumb_t;
+
+static int crumbs(const explorer_t *e, crumb_t out[CRUMBS_MAX])
+{
+    int left = up_rect().x + up_rect().w + 10, room = e->width - 12 - left, n = 0;
+    size_t end = strlen(e->folder);
+    for (bool more = true; more; ) {
+        size_t start = end;
+        crumb_t *c = &out[n];
+        while (start > 0 && e->folder[start - 1] != '/')
+            start--;
+        c->length = end;
+        if (end == 0) {
+            strlcpy(c->label, "Eigene Dateien", sizeof(c->label));
+        } else {
+            memcpy(c->label, e->folder + start, end - start);
+            c->label[end - start] = '\0';
+        }
+        int width = ui_text_width(c->label, false) + 16;
+        width = width > 240 ? 240 : width;
+        more = end > 0;
+        if (n > 0 && (width + (more ? 54 : 0) > room || n == CRUMBS_MAX - 1)) {
+            strlcpy(c->label, "...", sizeof(c->label));
+            width = 34;
+            more = false;
+        }
+        c->rect = rect_make(0, TOOLBAR_H + 4, width, PATH_H - 8);
+        room -= width + 14;
+        n++;
+        end = start > 0 ? start - 1 : 0;
+    }
+    /* Gesammelt wurde von hinten nach vorn. */
+    for (int i = 0, k = n - 1; i < k; i++, k--) {
+        crumb_t swap = out[i];
+        out[i] = out[k];
+        out[k] = swap;
+    }
+    for (int i = 0; i < n; i++) {
+        out[i].rect.x = left;
+        left += out[i].rect.w + 14;
+    }
+    return n;
+}
+
+/* Seitenleiste: 0 sind die eigenen Dateien, dann ihre Ordner; ganz unten der Papierkorb. */
+static rect_t trash_rect(const explorer_t *e)
+{
+    return rect_make(6, e->height - STATUS_H - PLACE_ROW - 6, SIDEBAR_W - 12, PLACE_ROW - 2);
+}
+
+static rect_t place_rect(int i)
+{
+    int indent = i > 0 ? 14 : 0;
+    return rect_make(6 + indent, TOP_H + 8 + i * PLACE_ROW, SIDEBAR_W - 12 - indent, PLACE_ROW - 2);
+}
+
+static int places_shown(const explorer_t *e)
+{
+    int fit = (trash_rect(e).y - 6 - place_rect(0).y) / PLACE_ROW;
+    return e->place_count + 1 < fit ? e->place_count + 1 : fit < 1 ? 1 : fit;
 }
 
 /* Der Bereich der Zeilen, ohne Rollbalken */
 static rect_t list_rect(const explorer_t *e)
 {
-    int y = TOOLBAR_H + HEADER_H;
+    int y = TOP_H + HEADER_H;
     return rect_make(SIDEBAR_W, y, e->width - SIDEBAR_W - SCROLL_W, e->height - STATUS_H - y);
 }
 
@@ -267,17 +376,23 @@ static int row_at(const explorer_t *e, int x, int y)
 }
 
 /* Im schmalen Fenster fehlt die Spalte "Art" zugunsten der Namen - das Symbol
- * davor sagt dasselbe. */
+ * davor sagt dasselbe. Im Papierkorb ist wichtiger, woher etwas kam. */
 static bool shows_type(const explorer_t *e)
 {
-    return list_rect(e).w >= WIDE_LIST;
+    return !e->trash && list_rect(e).w >= WIDE_LIST;
+}
+
+/* Die letzte Spalte: der Stand der Sicherung, im Papierkorb die Herkunft */
+static int state_width(const explorer_t *e)
+{
+    return !e->trash ? STATE_W : list_rect(e).w / 3;
 }
 
 /* Spalten: Name füllt, was die anderen übrig lassen. */
 static int column_x(const explorer_t *e, sort_t column)
 {
     rect_t l = list_rect(e);
-    int size = l.x + l.w - STATE_W - SIZE_W;
+    int size = l.x + l.w - state_width(e) - SIZE_W;
     return column == SORT_NAME                  ? l.x + 12
          : column == SORT_TYPE && shows_type(e) ? size - TYPE_W : size;
 }
@@ -333,15 +448,52 @@ static void clipped(surface_t *s, int x, int y, int width, const char *text, col
     gfx_reset_clip(s);
 }
 
-static void format_size(size_t size, char *out, size_t n)
+/* Was liegt unter dem Zeiger, während etwas gezogen wird? */
+typedef enum { DROP_NONE, DROP_FOLDER, DROP_TRASH } drop_t;
+
+static drop_t drop_at(const explorer_t *e, int x, int y, char *folder, rect_t *where)
 {
-    if (size < 1024)
-        ksnprintf(out, n, "%u B", (uint32_t)size);
-    else if (size < 1024 * 1024)
-        ksnprintf(out, n, "%u,%u KB", (uint32_t)(size / 1024), (uint32_t)(size % 1024 * 10 / 1024));
-    else
-        ksnprintf(out, n, "%u,%u MB", (uint32_t)(size >> 20),
-                  (uint32_t)((size & 0xFFFFF) * 10 >> 20));
+    char moved[FS_PATH_MAX], parent[FS_PATH_MAX];
+    drop_t drop = DROP_NONE;
+    const listed_t *item = current(e);
+
+    if (!item)
+        return DROP_NONE;
+    if (rect_contains(trash_rect(e), x, y)) {
+        *where = trash_rect(e);
+        return e->trash ? DROP_NONE : DROP_TRASH;
+    }
+    for (int i = 0; i < places_shown(e); i++) {
+        if (rect_contains(place_rect(i), x, y)) {
+            strlcpy(folder, i ? e->places[i - 1] : "", FS_PATH_MAX);
+            *where = place_rect(i);
+            drop = DROP_FOLDER;
+        }
+    }
+    if (e->trash)
+        return drop;
+
+    crumb_t path[CRUMBS_MAX];
+    int n = crumbs(e, path);
+    for (int i = 0; i < n; i++) {
+        if (rect_contains(path[i].rect, x, y)) {
+            strlcpy(folder, e->folder, path[i].length + 1);
+            *where = path[i].rect;
+            drop = DROP_FOLDER;
+        }
+    }
+    int row = row_at(e, x, y);
+    if (row >= 0 && e->items[row].folder && fs_join(e->folder, e->items[row].name, folder)) {
+        *where = row_rect(e, row);
+        drop = DROP_FOLDER;
+    }
+    /* Dorthin, wo es schon liegt, und in sich selbst hinein geht nicht. */
+    current_path(e, moved);
+    fs_parent(moved, parent);
+    if (drop == DROP_FOLDER && (strcmp(folder, parent) == 0 || strcmp(folder, moved) == 0 ||
+                                (item->folder && fs_inside(folder, moved))))
+        drop = DROP_NONE;
+    return drop;
 }
 
 static void draw_toolbar(const explorer_t *e, surface_t *s)
@@ -358,31 +510,75 @@ static void draw_toolbar(const explorer_t *e, surface_t *s)
     }
 }
 
+static void draw_path(const explorer_t *e, surface_t *s)
+{
+    rect_t up = up_rect();
+    color_t ink = possible(e, CMD_UP) ? C_TEXT : C_DISABLED;
+    int y = TOOLBAR_H + (PATH_H - FONT_H) / 2;
+    gfx_fill(s, 0, TOOLBAR_H, e->width, PATH_H, C_BACKGROUND);
+    gfx_fill(s, 0, TOOLBAR_H + PATH_H - 1, e->width, 1, C_LINE);
+
+    /* Pfeil nach oben */
+    for (int k = 0; k < 6; k++)
+        gfx_fill(s, up.x + 12 - k, up.y + 7 + k, 2 * k + 1, 1, ink);
+    gfx_fill(s, up.x + 11, up.y + 13, 3, 6, ink);
+    ui_text(s, up.x + 26, y, "Hoch", ink, false);
+    gfx_fill(s, up.x + up.w + 3, up.y + 2, 1, up.h - 4, C_LINE);
+
+    if (e->trash) {
+        ui_text(s, up.x + up.w + 18, y, "Papierkorb", C_TEXT, false);
+        return;
+    }
+    crumb_t path[CRUMBS_MAX];
+    int n = crumbs(e, path);
+    for (int i = 0; i < n; i++) {
+        rect_t r = path[i].rect;
+        clipped(s, r.x + 8, y, r.w - 14, path[i].label, i == n - 1 ? C_TEXT : C_ACCENT);
+        for (int k = 0; i < n - 1 && k < 4; k++) {      /* kleiner Pfeil zum nächsten */
+            gfx_fill(s, r.x + r.w + 4 + k, r.y + r.h / 2 - 3 + k, 2, 1, C_MUTED);
+            gfx_fill(s, r.x + r.w + 4 + k, r.y + r.h / 2 + 3 - k, 2, 1, C_MUTED);
+        }
+    }
+}
+
+static void draw_place(const explorer_t *e, surface_t *s, rect_t r, const char *label, icon_t icon,
+                       bool here)
+{
+    (void)e;
+    if (here)
+        gfx_fill(s, r.x, r.y, r.w, r.h, C_SELECTED);
+    icon_draw(s, r.x + 6, r.y + 5, 20, icon);
+    clipped(s, r.x + 33, r.y + (r.h - FONT_H) / 2, r.w - 38, label, C_TEXT);
+}
+
 static void draw_sidebar(const explorer_t *e, surface_t *s)
 {
-    gfx_fill(s, 0, TOOLBAR_H, SIDEBAR_W, e->height - TOOLBAR_H - STATUS_H, C_PANEL);
-    gfx_fill(s, SIDEBAR_W - 1, TOOLBAR_H, 1, e->height - TOOLBAR_H - STATUS_H, C_LINE);
-    for (int i = 0; i < 2; i++) {
-        rect_t r = folder_rect(i);
-        int count = i ? e->trash_count : e->own_count;
-        char number[12];
-        if (e->trash == (i == 1))
-            gfx_fill(s, r.x, r.y, r.w, r.h, C_SELECTED);
-        icon_draw(s, r.x + 6, r.y + 6, 20, i == 0 ? ICON_FOLDER : count ? ICON_TRASH_FULL
-                                                                        : ICON_TRASH);
-        ui_text(s, r.x + 34, r.y + 8, i ? "Papierkorb" : "Eigene Dateien", C_TEXT, false);
-        ksnprintf(number, sizeof(number), "%d", count);
-        ui_text(s, r.x + r.w - 6 - ui_text_width(number, false), r.y + 8, number, C_MUTED, false);
+    gfx_fill(s, 0, TOP_H, SIDEBAR_W, e->height - TOP_H - STATUS_H, C_PANEL);
+    gfx_fill(s, SIDEBAR_W - 1, TOP_H, 1, e->height - TOP_H - STATUS_H, C_LINE);
+    for (int i = 0; i < places_shown(e); i++) {
+        const char *name = i ? e->places[i - 1] : "";
+        /* Hervorgehoben ist auch der oberste Ordner über dem, der gerade gezeigt wird. */
+        bool here = !e->trash && (strcmp(e->folder, name) == 0 ||
+                                  (i > 0 && fs_inside(e->folder, name)));
+        draw_place(e, s, place_rect(i), i ? name : "Eigene Dateien", ICON_FOLDER, here);
     }
+
+    rect_t r = trash_rect(e);
+    char number[12];
+    draw_place(e, s, r, "Papierkorb", e->trash_count ? ICON_TRASH_FULL : ICON_TRASH, e->trash);
+    ksnprintf(number, sizeof(number), "%d", e->trash_count);
+    if (e->trash_count)
+        ui_text(s, r.x + r.w - 8 - ui_text_width(number, false), r.y + (r.h - FONT_H) / 2, number,
+                C_MUTED, false);
 }
 
 static void draw_header(const explorer_t *e, surface_t *s)
 {
     static const char *const labels[] = { "Name", "Art", "Größe" };
     rect_t l = list_rect(e);
-    int y = TOOLBAR_H + 6;
-    gfx_fill(s, l.x, TOOLBAR_H, e->width - l.x, HEADER_H, C_BACKGROUND);
-    gfx_fill(s, l.x, TOOLBAR_H + HEADER_H - 1, e->width - l.x, 1, C_LINE);
+    int y = TOP_H + 6;
+    gfx_fill(s, l.x, TOP_H, e->width - l.x, HEADER_H, C_BACKGROUND);
+    gfx_fill(s, l.x, TOP_H + HEADER_H - 1, e->width - l.x, 1, C_LINE);
     for (int i = SORT_NAME; i <= SORT_SIZE; i++) {
         if (i == SORT_TYPE && !shows_type(e))
             continue;
@@ -395,7 +591,7 @@ static void draw_header(const explorer_t *e, surface_t *s)
                          e->descending ? 7 - 2 * k : 1 + 2 * k, 1, C_ACCENT);
         }
     }
-    ui_text(s, l.x + l.w - STATE_W + 6, y, "Stand", C_MUTED, false);
+    ui_text(s, l.x + l.w - state_width(e) + 6, y, e->trash ? "Herkunft" : "Stand", C_MUTED, false);
 }
 
 static rect_t input_rect(const explorer_t *e)
@@ -426,34 +622,55 @@ static void draw_input(const explorer_t *e, surface_t *s)
     gfx_reset_clip(s);
 }
 
+/* Ausgeschnitten und noch nicht eingefügt? */
+static bool is_cut(const explorer_t *e, const listed_t *item)
+{
+    char path[FS_PATH_MAX];
+    return clipboard_cut && !e->trash && fs_join(e->folder, item->name, path) &&
+           strcmp(path, clipboard) == 0;
+}
+
 static void draw_list(const explorer_t *e, surface_t *s)
 {
     rect_t l = list_rect(e);
     gfx_fill(s, l.x, l.y, l.w + SCROLL_W, l.h, C_BACKGROUND);
 
     for (int i = e->top; i < e->count && i < e->top + list_rows(e) + 1; i++) {
-        const item_t *item = &e->items[i];
+        const listed_t *item = &e->items[i];
         rect_t r = row_rect(e, i);
-        int y = r.y + (ROW_H - FONT_H) / 2;
-        char size[24];
+        int y = r.y + (ROW_H - FONT_H) / 2, state_x = r.x + r.w - state_width(e) + 6;
+        char size[24], path[FS_PATH_MAX];
         if (r.y + r.h > l.y + l.h)
             break;
         if (i == e->selected || i == e->hover)
             gfx_fill(s, r.x + 4, r.y, r.w - 8, r.h, i == e->selected ? C_SELECTED : C_HOVER);
         icon_draw(s, r.x + 12, r.y + 4, 20, item->type->icon);
         if (!(e->mode == MODE_RENAME && i == e->selected))
-            clipped(s, r.x + 40, y, column_x(e, SORT_TYPE) - r.x - 52, item->name, C_TEXT);
+            clipped(s, r.x + 40, y, column_x(e, SORT_TYPE) - r.x - 52, item->name,
+                    is_cut(e, item) ? C_DISABLED : C_TEXT);
         if (shows_type(e))
             ui_text(s, column_x(e, SORT_TYPE), y, item->type->label, C_MUTED, false);
-        format_size(item->size, size, sizeof(size));
-        ui_text(s, column_x(e, SORT_SIZE), y, size, C_MUTED, false);
-        ui_text(s, r.x + r.w - STATE_W + 6, y,
+        if (!(e->trash && item->folder)) {
+            format_listed_size(item, size, sizeof(size));
+            ui_text(s, column_x(e, SORT_SIZE), y, size, C_MUTED, false);
+        }
+        if (e->trash) {
+            char parent[FS_PATH_MAX];
+            fs_trash_origin(item->index, path);
+            fs_parent(path, parent);
+            clipped(s, state_x, y, state_width(e) - 14, !*path    ? "unbekannt"
+                                                        : *parent ? parent : "Eigene Dateien",
+                    C_MUTED);
+            continue;
+        }
+        ui_text(s, state_x, y,
                 item->builtin ? "mitgeliefert" : item->saved ? "gesichert" : "nicht gesichert",
                 item->saved || item->builtin ? C_MUTED : C_ERROR, false);
     }
     if (e->count == 0) {
-        const char *text = e->trash ? "Der Papierkorb ist leer."
-                                    : "Hier ist noch nichts - \"Neu\" legt eine Datei an.";
+        const char *text = e->trash     ? "Der Papierkorb ist leer."
+                           : *e->folder ? "Dieser Ordner ist leer."
+                                        : "Hier ist noch nichts - \"Neue Datei\" legt eine an.";
         ui_text(s, l.x + (l.w - ui_text_width(text, false)) / 2, l.y + 48, text, C_MUTED, false);
     }
 
@@ -470,19 +687,31 @@ static void draw_list(const explorer_t *e, surface_t *s)
 static void draw_status(const explorer_t *e, surface_t *s)
 {
     int y = e->height - STATUS_H;
-    char text[160], size[24];
+    char text[240], size[24];
     gfx_fill(s, 0, y, e->width, STATUS_H, C_PANEL);
     gfx_fill(s, 0, y, e->width, 1, C_LINE);
 
     size_t total = 0;
-    for (int i = 0; i < e->count; i++)
-        total += e->items[i].size;
-    format_size(total, size, sizeof(size));
-    if (e->message[0])
+    int folders = 0, all = e->count;
+    for (int i = 0; i < all; i++) {
+        folders += e->items[i].folder;
+        total += e->items[i].folder ? 0 : e->items[i].size;
+    }
+    format_file_size(total, size, sizeof(size));
+    if (e->message[0]) {
         strlcpy(text, e->message, sizeof(text));
-    else
-        ksnprintf(text, sizeof(text), "%d %s, %s", e->count, e->count == 1 ? "Datei" : "Dateien",
-                  size);
+    } else {
+        int n = 0, unseen = fs_unseen(e->trash ? "" : e->folder, e->trash);
+        text[0] = '\0';
+        if (folders)
+            n = ksnprintf(text, sizeof(text), "%d Ordner%s", folders, folders < all ? ", " : "");
+        if (folders < all || !all)
+            n += ksnprintf(text + n, sizeof(text) - (size_t)n, "%d %s, %s", all - folders,
+                           all - folders == 1 ? "Datei" : "Dateien", size);
+        if (unseen)
+            ksnprintf(text + n, sizeof(text) - (size_t)n, "   (%d weitere nicht darstellbar)",
+                      unseen);
+    }
 
     bool internal;
     const char *home = storage_home_name(&internal) ? internal ? "Sicherung: interne Platte"
@@ -496,14 +725,14 @@ static void draw_status(const explorer_t *e, surface_t *s)
 static void draw_confirm(const explorer_t *e, surface_t *s)
 {
     rect_t c = confirm_rect(e);
-    char text[128];
+    char text[FS_NAME_MAX + 80];
+    const listed_t *item = current(e);
     if (e->confirm == CMD_EMPTY)
-        ksnprintf(text, sizeof(text), e->trash_count == 1 ? "Die Datei im Papierkorb endgültig löschen?"
-                                                          : "Alle %d Dateien im Papierkorb endgültig löschen?",
-                  e->trash_count);
+        strlcpy(text, "Alles im Papierkorb endgültig löschen?", sizeof(text));
     else
-        ksnprintf(text, sizeof(text), "\"%s\" endgültig löschen?",
-                  current(e) ? current(e)->name : "");
+        ksnprintf(text, sizeof(text), item && item->folder
+                      ? "\"%s\" mit allem darin endgültig löschen?" : "\"%s\" endgültig löschen?",
+                  item ? item->name : "");
     gfx_darken(s, 0, 0, e->width, e->height, 25);
     gfx_fill(s, c.x, c.y, c.w, c.h, C_BACKGROUND);
     gfx_frame(s, c.x, c.y, c.w, c.h, C_ACCENT);
@@ -513,14 +742,38 @@ static void draw_confirm(const explorer_t *e, surface_t *s)
     ui_button(s, confirm_button(e, false), "Zurück (N)", false);
 }
 
+/* Was gerade gezogen wird, hängt am Zeiger; das Ziel darunter ist umrandet. */
+static void draw_drag(const explorer_t *e, surface_t *s)
+{
+    char folder[FS_PATH_MAX];
+    rect_t where;
+    const listed_t *item = current(e);
+    if (!item)
+        return;
+    if (drop_at(e, e->drag_x, e->drag_y, folder, &where) != DROP_NONE) {
+        gfx_frame(s, where.x, where.y, where.w, where.h, C_ACCENT);
+        gfx_frame(s, where.x + 1, where.y + 1, where.w - 2, where.h - 2, C_ACCENT);
+    }
+    int width = ui_text_width(item->name, false) + 42;
+    width = width > 260 ? 260 : width;
+    rect_t r = rect_make(e->drag_x + 12, e->drag_y + 8, width, 28);
+    gfx_fill_alpha(s, r.x, r.y, r.w, r.h, C_SELECTED, 220);
+    gfx_frame(s, r.x, r.y, r.w, r.h, C_ACCENT);
+    icon_draw(s, r.x + 6, r.y + 4, 20, item->type->icon);
+    clipped(s, r.x + 32, r.y + (r.h - FONT_H) / 2, r.w - 38, item->name, C_TEXT);
+}
+
 static void draw(const explorer_t *e)
 {
     surface_t *s = window_surface(e->window);
     draw_toolbar(e, s);
+    draw_path(e, s);
     draw_sidebar(e, s);
     draw_header(e, s);
     draw_list(e, s);
     draw_status(e, s);
+    if (e->dragging)
+        draw_drag(e, s);
     if (e->mode == MODE_CONFIRM)
         draw_confirm(e, s);
     window_invalidate(e->window, 0, 0, e->width, e->height);
@@ -530,14 +783,14 @@ static void draw(const explorer_t *e)
 
 static void start_rename(explorer_t *e)
 {
-    const item_t *item = current(e);
+    const listed_t *item = current(e);
     if (!item || e->trash)
         return;
     strlcpy(e->input, item->name, sizeof(e->input));
     e->input_len = (int)strlen(e->input);
     /* Markiert ist der Name ohne Endung: Lostippen ersetzt ihn. */
     e->marked = e->input_len;
-    for (int i = e->input_len - 1; i > 0; i--) {
+    for (int i = e->input_len - 1; i > 0 && !item->folder; i--) {
         if (e->input[i] == '.') {
             e->marked = i;
             break;
@@ -552,18 +805,31 @@ static void start_rename(explorer_t *e)
 /* false: Der Name geht nicht, das Eingabefeld bleibt offen. */
 static bool finish_rename(explorer_t *e)
 {
-    const item_t *item = current(e);
+    const listed_t *item = current(e);
+    char from[FS_PATH_MAX], to[FS_PATH_MAX];
     if (e->mode != MODE_RENAME)
         return true;
+    /* Leerzeichen am Rand sieht niemand - und unter Windows machen sie nur Ärger. */
+    while (e->input_len > 0 && e->input[e->input_len - 1] == ' ')
+        e->input[--e->input_len] = '\0';
+    while (e->input[0] == ' ')
+        memmove(e->input, e->input + 1, (size_t)e->input_len--);
+    e->marked = 0;
+    e->cursor = e->cursor > e->input_len ? e->input_len : e->cursor;
     if (!item || strcmp(item->name, e->input) == 0) {
         e->mode = MODE_LIST;
         say(e, false, "");
         return true;
     }
-    int err = fs_rename(item->name, e->input);
+    current_path(e, from);
+    bool slash = false;                 /* er wäre ein Pfad und kein Name */
+    for (const char *p = e->input; *p; p++)
+        slash = slash || *p == '/';
+    int err = slash ? FS_ERR_NAME : !fs_join(e->folder, e->input, to) ? FS_ERR_LONG
+                                                                      : fs_move(from, to);
     if (err != FS_OK) {
         if (err == FS_ERR_NAME)
-            say(e, true, "Der Name geht nicht - erlaubt sind Buchstaben, Ziffern, Punkt, - und _");
+            say(e, true, "Der Name geht nicht: ohne / \\ : * ? \" < > | und ohne Punkt am Rand");
         else
             say_error(e, "Umbenennen geht nicht", err);
         return false;
@@ -624,9 +890,6 @@ static void rename_key(explorer_t *e, int key, int mods)
     } else if (key >= ' ' && key < 0x800 && key != 127 && !(mods & MOD_CTRL)) {
         char bytes[2];
         int n = 0;
-        /* Leerzeichen gehen in Dateinamen hier nicht; ein Bindestrich schon. */
-        if (key == ' ')
-            key = '-';
         if (key < 0x80) {
             bytes[n++] = (char)key;
         } else {
@@ -652,11 +915,17 @@ static void rename_key(explorer_t *e, int key, int mods)
 
 static void open_item(explorer_t *e, bool in_editor)
 {
-    const item_t *item = current(e);
+    const listed_t *item = current(e);
+    char path[FS_PATH_MAX];
     if (!item)
         return;
     if (e->trash) {
         say(e, false, "Im Papierkorb lässt sich nichts öffnen - erst zurückholen.");
+        return;
+    }
+    current_path(e, path);
+    if (item->folder) {
+        show_place(e, false, path);
         return;
     }
     const char *app = in_editor ? "editor" : item->type->app;
@@ -664,7 +933,7 @@ static void open_item(explorer_t *e, bool in_editor)
         /* Unbekannte Endung: Sieht der Inhalt nach Text aus, nimmt ihn der Editor. */
         char *data;
         size_t size;
-        int err = fs_read(item->name, &data, &size);
+        int err = fs_read(path, &data, &size);
         if (err != FS_OK) {
             say_error(e, "Öffnen geht nicht", err);
             return;
@@ -680,40 +949,112 @@ static void open_item(explorer_t *e, bool in_editor)
             return;
         }
     }
-    if (!gui_launch_with(app, item->name))
+    if (!gui_launch_with(app, path))
         say(e, true, "Das Programm ließ sich nicht starten.");
 }
 
-static void new_file(explorer_t *e)
+static void open_window(explorer_t *e)
 {
-    char name[FS_NAME_MAX];
-    int err = fs_unique_name("neu.txt", name) ? fs_write(name, "", 0, false) : FS_ERR_FULL;
+    char place[FS_PATH_MAX + 8] = "ordner:";
+    current_path(e, place + 7);
+    if (!gui_launch_with("dateien", place))
+        say(e, true, "Das Fenster ließ sich nicht öffnen.");
+}
+
+/* Legt etwas Neues in den gezeigten Ordner; der Name lässt sich gleich eintippen. */
+static void create(explorer_t *e, bool folder)
+{
+    char wanted[FS_PATH_MAX], path[FS_PATH_MAX];
+    int err = FS_ERR_LONG;
+    if (fs_join(e->folder, folder ? "Neuer Ordner" : "Neue Datei.txt", wanted))
+        err = !fs_unique_path(wanted, folder, path) ? FS_ERR_LONG
+              : folder ? fs_make_folder(path) : fs_write(path, "", 0, false);
     if (err != FS_OK) {
         say_error(e, "Anlegen geht nicht", err);
         return;
     }
     refresh(e);
-    select_name(e, name);
+    select_name(e, fs_base_name(path));
     start_rename(e);
 }
 
-static void copy_file(explorer_t *e, const char *source)
+/*
+ * Kopiert oder verschiebt etwas in einen Ordner. Gibt es den Namen dort schon,
+ * bekommt das Neue einen anderen; überschrieben wird nie etwas.
+ */
+static bool transfer(explorer_t *e, const char *from, const char *folder, bool move)
 {
-    char *data, name[FS_NAME_MAX], text[128];
-    size_t size;
-    int err = fs_read(source, &data, &size);
-    if (err == FS_OK) {
-        err = fs_unique_name(source, name) ? fs_write(name, data, size, false) : FS_ERR_FULL;
-        kfree(data);
-    }
+    char wanted[FS_PATH_MAX], path[FS_PATH_MAX], text[200];
+    int err = FS_ERR_LONG;
+    say_busy(e, move ? "Wird verschoben ..." : "Wird kopiert ...");
+    if (!fs_find(from))
+        err = FS_ERR_NOT_FOUND;
+    else if (fs_join(folder, fs_base_name(from), wanted) &&
+             fs_unique_path(wanted, fs_is_folder(from), path))
+        err = move ? fs_move(from, path) : fs_copy(from, path);
     if (err != FS_OK) {
-        say_error(e, "Kopieren geht nicht", err);
-        return;
+        say_error(e, move ? "Verschieben geht nicht" : "Kopieren geht nicht", err);
+        refresh(e);
+        return false;
     }
     refresh(e);
-    select_name(e, name);
-    ksnprintf(text, sizeof(text), "Kopie angelegt: %s", name);
+    if (strcmp(folder, e->folder) == 0 && !e->trash)
+        select_name(e, fs_base_name(path));
+    if (move)
+        ksnprintf(text, sizeof(text), "%s liegt jetzt in: %s", fs_base_name(path),
+                  *folder ? folder : "Eigene Dateien");
+    else
+        ksnprintf(text, sizeof(text), "Kopie angelegt: %s", fs_base_name(path));
     say(e, false, text);
+    return true;
+}
+
+static void paste(explorer_t *e)
+{
+    char from[FS_PATH_MAX], parent[FS_PATH_MAX];
+    strlcpy(from, clipboard, sizeof(from));
+    fs_parent(from, parent);
+    if (clipboard_cut && strcmp(parent, e->folder) == 0) {
+        clipboard_cut = false;          /* liegt schon hier: Ausschneiden aufheben */
+        clipboard[0] = '\0';
+        return;
+    }
+    if (transfer(e, from, e->folder, clipboard_cut) && clipboard_cut) {
+        clipboard_cut = false;
+        clipboard[0] = '\0';
+    }
+}
+
+static void trash_item(explorer_t *e)
+{
+    char path[FS_PATH_MAX], text[200];
+    current_path(e, path);
+    ksnprintf(text, sizeof(text), "Im Papierkorb: %s", fs_base_name(path));
+    int err = fs_trash(path);
+    if (err == FS_OK)
+        say(e, false, text);
+    else
+        say_error(e, "Löschen geht nicht", err);
+    refresh(e);
+}
+
+static void restore_item(explorer_t *e, const char *folder)
+{
+    char path[FS_PATH_MAX], parent[FS_PATH_MAX], text[FS_PATH_MAX + 40];
+    int err = fs_restore(current(e)->name, path);
+    if (err != FS_OK) {
+        say_error(e, "Zurückholen geht nicht", err);
+        refresh(e);
+        return;
+    }
+    fs_parent(path, parent);
+    if (folder && strcmp(folder, parent) != 0) {
+        transfer(e, path, folder, true);        /* auf einen bestimmten Ordner gezogen */
+        return;
+    }
+    ksnprintf(text, sizeof(text), "Zurückgeholt: %s", path);
+    say(e, false, text);
+    refresh(e);
 }
 
 static void ask(explorer_t *e, int command)
@@ -725,14 +1066,21 @@ static void ask(explorer_t *e, int command)
 
 static void confirmed(explorer_t *e)
 {
-    char text[128];
+    char text[160];
     e->mode = MODE_LIST;
     if (e->confirm == CMD_EMPTY) {
-        ksnprintf(text, sizeof(text), "Papierkorb geleert (%d)", fs_empty_trash());
-        say(e, false, text);
+        int left;
+        say_busy(e, "Der Papierkorb wird geleert ...");
+        fs_empty_trash(&left);
+        if (left)
+            ksnprintf(text, sizeof(text), "%d %s sich nicht löschen: darin liegt etwas, das HelloOS "
+                      "nicht anzeigen kann", left, left == 1 ? "lässt" : "lassen");
+        say(e, left > 0, left ? text : "Der Papierkorb ist geleert.");
     } else if (current(e)) {
-        const char *name = current(e)->name;
-        int err = e->trash ? fs_purge(name) : fs_remove(name);
+        char path[FS_PATH_MAX];
+        current_path(e, path);
+        say_busy(e, "Wird gelöscht ...");
+        int err = e->trash ? fs_purge(path) : fs_remove_all(path);
         if (err != FS_OK)
             say_error(e, "Löschen geht nicht", err);
         else
@@ -743,70 +1091,67 @@ static void confirmed(explorer_t *e)
 
 static void run(explorer_t *e, int command)
 {
-    char text[128], name[FS_NAME_MAX];
-    int err;
+    char text[200], path[FS_PATH_MAX];
     if (!finish_rename(e))
         return;
     say(e, false, "");
     if (!possible(e, command))
         return;
-    const item_t *item = current(e);
+    const listed_t *item = current(e);
+    current_path(e, path);
 
     switch (command) {
     case CMD_OPEN:
     case CMD_EDIT:
         open_item(e, command == CMD_EDIT);
         break;
+    case CMD_OPEN_WINDOW:
+        open_window(e);
+        break;
+    case CMD_WALLPAPER:
+        settings_use_picture(path);
+        say(e, false, "Das Bild ist jetzt der Hintergrund des Desktops.");
+        break;
+    case CMD_UP:
+        go_up(e);
+        break;
     case CMD_NEW:
-        if (!e->trash)
-            new_file(e);
+    case CMD_NEW_FOLDER:
+        create(e, command == CMD_NEW_FOLDER);
         break;
     case CMD_RENAME:
         start_rename(e);
         break;
+    case CMD_CUT:
     case CMD_COPY:
         if (e->trash)
             break;
-        strlcpy(clipboard, item->name, sizeof(clipboard));
-        ksnprintf(text, sizeof(text), "Kopiert: %s   (Strg+V fügt sie ein)", item->name);
+        strlcpy(clipboard, path, sizeof(clipboard));
+        clipboard_cut = command == CMD_CUT;
+        ksnprintf(text, sizeof(text), "%s: %s   (Strg+V fügt es ein)",
+                  clipboard_cut ? "Ausgeschnitten" : "Kopiert", item->name);
         say(e, false, text);
         break;
     case CMD_PASTE:
-        if (!e->trash)
-            copy_file(e, clipboard);
+        paste(e);
         break;
     case CMD_DUPLICATE:
         if (!e->trash)
-            copy_file(e, item->name);
+            transfer(e, path, e->folder, false);
         break;
     case CMD_TRASH:
-        if (e->trash) {
+        if (e->trash)
             ask(e, CMD_PURGE);
-            break;
-        }
-        ksnprintf(text, sizeof(text), "Im Papierkorb: %s", item->name);
-        err = fs_trash(item->name);
-        if (err == FS_OK)
-            say(e, false, text);
         else
-            say_error(e, "Löschen geht nicht", err);
-        refresh(e);
+            trash_item(e);
         break;
     case CMD_PURGE:
     case CMD_EMPTY:
         ask(e, command);
         break;
     case CMD_RESTORE:
-        if (!e->trash)
-            break;
-        err = fs_restore(item->name, name);
-        if (err == FS_OK) {
-            ksnprintf(text, sizeof(text), "Zurückgeholt: %s", name);
-            say(e, false, text);
-        } else {
-            say_error(e, "Zurückholen geht nicht", err);
-        }
-        refresh(e);
+        if (e->trash)
+            restore_item(e, NULL);
         break;
     }
 }
@@ -840,7 +1185,11 @@ static void list_key(explorer_t *e, int key, int mods)
     int page = list_rows(e) - 1;
     say(e, false, "");
     if (mods & MOD_CTRL) {
-        if (key == 3)                   /* Strg+C */
+        if (key == 'N')                 /* Strg+Umschalt+N */
+            run(e, CMD_NEW_FOLDER);
+        else if (key == 24)             /* Strg+X */
+            run(e, CMD_CUT);
+        else if (key == 3)              /* Strg+C */
             run(e, CMD_COPY);
         else if (key == 22)             /* Strg+V */
             run(e, CMD_PASTE);
@@ -848,7 +1197,12 @@ static void list_key(explorer_t *e, int key, int mods)
             run(e, CMD_NEW);
         return;
     }
+    if ((mods & MOD_ALT) && key == KEY_UP) {
+        run(e, CMD_UP);
+        return;
+    }
     switch (key) {
+    case '\b':          run(e, CMD_UP); break;
     case KEY_UP:        move_selection(e, e->selected - 1); break;
     case KEY_DOWN:      move_selection(e, e->selected + 1); break;
     case KEY_PAGE_UP:   move_selection(e, e->selected - page); break;
@@ -856,7 +1210,7 @@ static void list_key(explorer_t *e, int key, int mods)
     case KEY_HOME:      move_selection(e, 0); break;
     case KEY_END:       move_selection(e, e->count - 1); break;
     case '\n':          run(e, e->trash ? CMD_RESTORE : CMD_OPEN); break;
-    case '\t':          show_folder(e, !e->trash); break;
+    case '\t':          show_place(e, !e->trash, ""); break;
     case KEY_F1 + 1:    run(e, CMD_RENAME); break;
     case KEY_DELETE:    run(e, (mods & MOD_SHIFT) ? CMD_PURGE : CMD_TRASH); break;
     default:
@@ -908,18 +1262,36 @@ static void mouse_down(explorer_t *e, const event_t *ev)
             return;
         }
     }
-    for (int i = 0; i < 2; i++) {
-        if (rect_contains(folder_rect(i), ev->x, ev->y)) {
-            show_folder(e, i == 1);
+    if (rect_contains(up_rect(), ev->x, ev->y)) {
+        run(e, CMD_UP);
+        return;
+    }
+    crumb_t path[CRUMBS_MAX];
+    int n = e->trash ? 0 : crumbs(e, path);
+    for (int i = 0; i < n; i++) {
+        if (rect_contains(path[i].rect, ev->x, ev->y)) {
+            char folder[FS_PATH_MAX];
+            strlcpy(folder, e->folder, path[i].length + 1);
+            show_place(e, false, folder);
             return;
         }
+    }
+    for (int i = 0; i < places_shown(e); i++) {
+        if (rect_contains(place_rect(i), ev->x, ev->y)) {
+            show_place(e, false, i ? e->places[i - 1] : "");
+            return;
+        }
+    }
+    if (rect_contains(trash_rect(e), ev->x, ev->y)) {
+        show_place(e, true, "");
+        return;
     }
     if (rect_contains(scrollbar_rect(e), ev->x, ev->y)) {
         e->scrolling = true;
         scroll_to(e, ev->y);
         return;
     }
-    if (ev->x >= SIDEBAR_W && ev->y >= TOOLBAR_H && ev->y < TOOLBAR_H + HEADER_H) {
+    if (ev->x >= SIDEBAR_W && ev->y >= TOP_H && ev->y < TOP_H + HEADER_H) {
         /* Spaltenkopf: danach sortieren, noch einmal: andersherum */
         sort_t column = ev->x >= column_x(e, SORT_SIZE)   ? SORT_SIZE
                         : ev->x >= column_x(e, SORT_TYPE) ? SORT_TYPE : SORT_NAME;
@@ -932,9 +1304,53 @@ static void mouse_down(explorer_t *e, const event_t *ev)
         int i = row_at(e, ev->x, ev->y);
         bool again = i >= 0 && i == e->selected && ev->clicks == 2;
         e->selected = i;
-        if (again)
+        if (again) {
             run(e, e->trash ? CMD_RESTORE : CMD_OPEN);
+        } else if (i >= 0) {            /* vielleicht wird daraus ein Ziehen */
+            e->pressed = true;
+            e->press_x = ev->x;
+            e->press_y = ev->y;
+        }
     }
+}
+
+/* true: Es wird gezogen, das Bild ändert sich. */
+static bool drag_move(explorer_t *e, const event_t *ev)
+{
+    int dx = ev->x - e->press_x, dy = ev->y - e->press_y;
+    if (!e->pressed)
+        return false;
+    if (dx * dx + dy * dy >= DRAG_START * DRAG_START)
+        e->dragging = true;
+    e->drag_x = ev->x;
+    e->drag_y = ev->y;
+    if (e->dragging) {                  /* am Rand der Liste rollt sie mit */
+        rect_t l = list_rect(e);
+        if (ev->x >= l.x && ev->y >= l.y - ROW_H && ev->y < l.y + ROW_H / 2)
+            e->top--;
+        else if (ev->x >= l.x && ev->y >= l.y + l.h - ROW_H / 2)
+            e->top++;
+        clamp_top(e);
+    }
+    return e->dragging;
+}
+
+static void drag_end(explorer_t *e, const event_t *ev)
+{
+    char folder[FS_PATH_MAX], path[FS_PATH_MAX];
+    rect_t where;
+    bool dropped = e->dragging;
+    e->pressed = e->dragging = false;
+    if (!dropped)
+        return;
+    drop_t drop = drop_at(e, ev->x, ev->y, folder, &where);
+    current_path(e, path);
+    if (drop == DROP_TRASH)
+        trash_item(e);
+    else if (drop == DROP_FOLDER && e->trash)
+        restore_item(e, folder);
+    else if (drop == DROP_FOLDER)
+        transfer(e, path, folder, true);
 }
 
 static void context_menu(explorer_t *e, const event_t *ev)
@@ -944,7 +1360,7 @@ static void context_menu(explorer_t *e, const event_t *ev)
     if (!rect_contains(list_rect(e), ev->x, ev->y))
         return;
     e->selected = row_at(e, ev->x, ev->y);
-    const item_t *item = current(e);
+    const listed_t *item = current(e);
 
     if (e->trash) {
         const menu_item_t items[] = {
@@ -955,23 +1371,33 @@ static void context_menu(explorer_t *e, const event_t *ev)
         };
         window_show_menu(e->window, ev->x, ev->y, items, 4);
     } else if (item) {
-        const menu_item_t items[] = {
-            { "Öffnen", "Enter", CMD_OPEN, false },
-            { "Im Texteditor öffnen", NULL, CMD_EDIT, file_is_picture(item->name) },
-            { NULL, NULL, 0, false },
-            { "Kopieren", "Strg+C", CMD_COPY, false },
-            { "Kopie anlegen", NULL, CMD_DUPLICATE, false },
-            { "Umbenennen", "F2", CMD_RENAME, false },
-            { NULL, NULL, 0, false },
-            { "Löschen", "Entf", CMD_TRASH, false },
-        };
-        window_show_menu(e->window, ev->x, ev->y, items, 8);
+        bool picture = !item->folder && file_is_picture(item->name);
+        menu_item_t items[MENU_ITEMS_MAX];
+        int n = 0;
+        items[n++] = (menu_item_t){ "Öffnen", "Enter", CMD_OPEN, false };
+        if (item->folder)
+            items[n++] = (menu_item_t){ "In neuem Fenster öffnen", NULL, CMD_OPEN_WINDOW, false };
+        else if (picture)
+            items[n++] = (menu_item_t){ "Als Hintergrund verwenden", NULL, CMD_WALLPAPER, false };
+        else
+            items[n++] = (menu_item_t){ "Im Texteditor öffnen", NULL, CMD_EDIT, false };
+        items[n++] = (menu_item_t){ NULL, NULL, 0, false };
+        items[n++] = (menu_item_t){ "Ausschneiden", "Strg+X", CMD_CUT, false };
+        items[n++] = (menu_item_t){ "Kopieren", "Strg+C", CMD_COPY, false };
+        items[n++] = (menu_item_t){ "Kopie anlegen", NULL, CMD_DUPLICATE, false };
+        items[n++] = (menu_item_t){ "Umbenennen", "F2", CMD_RENAME, false };
+        items[n++] = (menu_item_t){ NULL, NULL, 0, false };
+        items[n++] = (menu_item_t){ "Löschen", "Entf", CMD_TRASH, false };
+        window_show_menu(e->window, ev->x, ev->y, items, n);
     } else {
         const menu_item_t items[] = {
+            { "Neuer Ordner", "Strg+Umschalt+N", CMD_NEW_FOLDER, false },
             { "Neue Datei", "Strg+N", CMD_NEW, false },
+            { NULL, NULL, 0, false },
             { "Einfügen", "Strg+V", CMD_PASTE, !clipboard[0] },
+            { "Eine Ebene höher", "Rücktaste", CMD_UP, !*e->folder },
         };
-        window_show_menu(e->window, ev->x, ev->y, items, 2);
+        window_show_menu(e->window, ev->x, ev->y, items, 5);
     }
 }
 
@@ -980,11 +1406,14 @@ void explorer_app(void *arg)
     char *place = arg;
     bool empty = place && strcmp(place, "leeren") == 0;
     bool trash = empty || (place && strcmp(place, "papierkorb") == 0);
+    char folder[FS_PATH_MAX] = "";
+    if (place && strlen(place) > 7 && memcmp(place, "ordner:", 7) == 0)
+        fs_resolve("", place + 7, folder);
     kfree(place);
 
     explorer_t *e = kzalloc(sizeof(*e));
     if (e) {
-        e->items = kmalloc(FS_MAX_FILES * sizeof(item_t));
+        e->items = kmalloc(FS_MAX_FILES * sizeof(listed_t));
         e->width = WIDTH;
         e->height = HEIGHT;
         e->window = e->items ? window_create("Dateien", WIDTH, HEIGHT) : NULL;
@@ -998,7 +1427,7 @@ void explorer_app(void *arg)
     window_set_resizable(e->window, MIN_W, MIN_H);
     window_track_pointer(e->window);
     window_own_key(e->window, KEY_F1 + 1);
-    show_folder(e, trash);
+    show_place(e, trash, folder);
     if (empty && e->trash_count > 0)
         ask(e, CMD_EMPTY);
     draw(e);
@@ -1007,7 +1436,7 @@ void explorer_app(void *arg)
         event_t ev;
         if (!window_get_event(e->window, &ev, 400)) {
             /* Hat ein anderes Programm etwas geändert? (Nicht mitten in einer Eingabe.) */
-            if (e->generation == fs_generation() || e->mode != MODE_LIST)
+            if (e->generation == fs_generation() || e->mode != MODE_LIST || e->pressed)
                 continue;
             refresh(e);
             draw(e);
@@ -1015,7 +1444,11 @@ void explorer_app(void *arg)
         }
         if (ev.type == EV_CLOSE)
             break;
-        if (ev.type == EV_MOUSE_MOVE && !e->scrolling) {
+        if (ev.type == EV_MOUSE_MOVE && e->pressed) {
+            if (!drag_move(e, &ev))
+                continue;
+            e->hover = -1;
+        } else if (ev.type == EV_MOUSE_MOVE && !e->scrolling) {
             int row = e->mode == MODE_LIST ? row_at(e, ev.x, ev.y) : -1;
             if (row == e->hover)
                 continue;               /* nichts Sichtbares hat sich geändert */
@@ -1024,6 +1457,7 @@ void explorer_app(void *arg)
             scroll_to(e, ev.y);
         } else if (ev.type == EV_MOUSE_UP) {
             e->scrolling = false;
+            drag_end(e, &ev);
         } else if (ev.type == EV_RESIZE && window_resize(e->window, ev.x, ev.y)) {
             e->width = ev.x;
             e->height = ev.y;
@@ -1038,6 +1472,9 @@ void explorer_app(void *arg)
             e->top -= ev.y * 3;
             clamp_top(e);
             e->hover = -1;
+        } else if (ev.type == EV_KEY && e->pressed) {
+            if (ev.key == 27)           /* doch nicht: alles bleibt, wo es ist */
+                e->pressed = e->dragging = false;
         } else if (ev.type == EV_KEY && e->mode == MODE_CONFIRM) {
             confirm_key(e, ev.key);
         } else if (ev.type == EV_KEY && e->mode == MODE_RENAME) {

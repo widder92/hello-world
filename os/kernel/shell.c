@@ -11,8 +11,10 @@
 #include "gui.h"
 #include "http.h"
 #include "input.h"
+#include "listing.h"
 #include "memory.h"
 #include "net.h"
+#include "settings.h"
 #include "sftp.h"
 #include "sound.h"
 #include "storage.h"
@@ -23,7 +25,7 @@
 
 #include <cpuid.h>
 
-#define LINE_MAX     128
+#define LINE_MAX     256
 #define HISTORY_MAX  8
 
 /* Zustand einer Shell - es können mehrere gleichzeitig laufen. */
@@ -31,16 +33,17 @@ typedef struct {
     char line[LINE_MAX];
     char history[HISTORY_MAX][LINE_MAX];
     int history_count;
+    char folder[FS_PATH_MAX];           /* aktueller Ordner; "" ist die oberste Ebene */
 } shell_t;
 
 /* --- Zeileneingabe ---------------------------------------------------------- */
 
-static void prompt(void)
+static void prompt(const shell_t *sh)
 {
     console_set_color(COLOR_GREEN);
     kprintf("helloos");
     console_set_color(COLOR_DEFAULT);
-    kprintf("> ");
+    kprintf("%s%s> ", *sh->folder ? ":" : "", sh->folder);
 }
 
 /* Löscht die sichtbare Zeile; Umlaute belegen zwei Bytes, aber eine Spalte. */
@@ -87,7 +90,7 @@ static bool read_line(shell_t *sh)
         }
         if (c == 12) {                  /* Strg+L: Bildschirm löschen */
             console_clear();
-            prompt();
+            prompt(sh);
             console_write(buf, len);
             continue;
         }
@@ -138,14 +141,20 @@ static bool read_line(shell_t *sh)
     return true;
 }
 
-/* Trennt das nächste Wort ab und rückt *cursor dahinter. */
+/*
+ * Trennt das nächste Wort ab und rückt *cursor dahinter. In Anführungszeichen
+ * darf es Leerzeichen enthalten: "Meine Bilder/strand 1.jpg".
+ */
 static char *next_token(char **cursor)
 {
     char *s = *cursor;
     while (*s == ' ')
         s++;
+    char end = *s == '"' ? '"' : ' ';
+    if (end == '"')
+        s++;
     char *token = s;
-    while (*s && *s != ' ')
+    while (*s && *s != end)
         s++;
     if (*s)
         *s++ = '\0';
@@ -153,6 +162,30 @@ static char *next_token(char **cursor)
         s++;
     *cursor = s;
     return token;
+}
+
+/* Der letzte Name in einer Zeile: Er darf auch ohne Anführungszeichen Leerzeichen enthalten. */
+static char *last_token(char **cursor)
+{
+    while (**cursor == ' ')
+        (*cursor)++;
+    if (**cursor == '"')
+        return next_token(cursor);
+    char *token = *cursor;
+    size_t len = strlen(token);
+    while (len > 0 && token[len - 1] == ' ')
+        token[--len] = '\0';
+    *cursor = token + len;
+    return token;
+}
+
+/* Macht aus einer Angabe den ganzen Pfad, vom Ordner der Shell aus gesehen. */
+static bool path_from(const shell_t *sh, const char *text, char out[FS_PATH_MAX])
+{
+    if (fs_resolve(sh->folder, text, out))
+        return true;
+    kprintf("Der Pfad ist zu lang.\n");
+    return false;
 }
 
 /* --- Befehle ---------------------------------------------------------------- */
@@ -388,7 +421,7 @@ static void cmd_start(shell_t *sh, char *args)
         kprintf("Es gibt keinen Bildschirm.\n");
     else if (!gui_launch(app))
         kprintf("Aufruf: start terminal | monitor | malen | info | claude | editor |\n"
-                "              transfer | browser | dateien | bilder | aus\n");
+                "              transfer | browser | dateien | bilder | einstellungen | aus\n");
 }
 
 static void cmd_browse(shell_t *sh, char *args)
@@ -403,11 +436,10 @@ static void cmd_browse(shell_t *sh, char *args)
 
 static void cmd_edit(shell_t *sh, char *args)
 {
-    (void)sh;
-    char *name = next_token(&args);
+    char *name = last_token(&args), path[FS_PATH_MAX];
     if (!gui_available())
         kprintf("Der Editor braucht einen Bildschirm.\n");
-    else if (!gui_launch_with("editor", name))
+    else if (path_from(sh, name, path) && !gui_launch_with("editor", path))
         kprintf("Der Editor ließ sich nicht starten.\n");
 }
 
@@ -656,17 +688,17 @@ static void cmd_web(shell_t *sh, char *args)
 
 static void warn_if_unsaved(const char *name);
 static void cmd_ls(shell_t *sh, char *args);
+static void cmd_cd(shell_t *sh, char *args);
 
 static void cmd_get(shell_t *sh, char *args)
 {
-    (void)sh;
     char *url = next_token(&args);
-    char *name = next_token(&args);
+    char *name = last_token(&args), path[FS_PATH_MAX];
     if (!*url || !*name) {
         kprintf("Aufruf: get <adresse> <datei>\n");
         return;
     }
-    if (!need_network())
+    if (!path_from(sh, name, path) || !need_network())
         return;
 
     http_response_t response;
@@ -674,13 +706,15 @@ static void cmd_get(shell_t *sh, char *args)
         kprintf("Fehler: %s\n", response.error);
         return;
     }
+    int err = response.status == 200 ? fs_write(path, response.body, response.length, false)
+                                     : FS_OK;
     if (response.status != 200)
         kprintf("Der Server antwortet mit Status %d.\n", response.status);
-    else if (fs_write(name, response.body, response.length, false) != FS_OK)
-        kprintf("Datei konnte nicht gespeichert werden.\n");
+    else if (err != FS_OK)
+        kprintf("Datei konnte nicht gespeichert werden: %s.\n", fs_error_text(err));
     else {
-        kprintf("%zu Bytes in %s gespeichert.\n", response.length, name);
-        warn_if_unsaved(name);
+        kprintf("%zu Bytes in %s gespeichert.\n", response.length, path);
+        warn_if_unsaved(path);
     }
     kfree(response.body);
 }
@@ -974,9 +1008,9 @@ static const char *base_name(const char *path)
     return base;
 }
 
-static void sftp_command(sftp_t *s, char *cwd, size_t cwd_size, char *line)
+static void sftp_command(shell_t *sh, sftp_t *s, char *cwd, size_t cwd_size, char *line)
 {
-    char path[1024], other[1024];
+    char path[1024], other[1024], own[FS_PATH_MAX];
     char *rest = line;
     char *command = next_token(&rest);
 
@@ -1012,7 +1046,7 @@ static void sftp_command(sftp_t *s, char *cwd, size_t cwd_size, char *line)
         strlcpy(cwd, other, cwd_size);
     } else if (strcmp(command, "get") == 0) {
         char *remote = next_token(&rest);
-        const char *local = *rest ? next_token(&rest) : base_name(remote);
+        const char *local = *rest ? last_token(&rest) : base_name(remote);
         char *data;
         size_t size;
         int shown = 0;
@@ -1025,18 +1059,19 @@ static void sftp_command(sftp_t *s, char *cwd, size_t cwd_size, char *line)
             kprintf("Fehler: %s\n", sftp_error(s));
             return;
         }
-        int err = fs_write(local, data, size, false);
+        int err = fs_resolve(sh->folder, local, own) ? fs_write(own, data, size, false)
+                                                     : FS_ERR_LONG;
         kfree(data);
         if (err != FS_OK) {
             kprintf("%sNicht gespeichert: %s. Gib einen eigenen Namen an: "
                     "get %s <name>\n", shown ? "\n" : "", fs_error_text(err), remote);
             return;
         }
-        kprintf("%s%zu Bytes geholt: %s\n", shown ? "\n" : "", size, local);
-        warn_if_unsaved(local);
+        kprintf("%s%zu Bytes geholt: %s\n", shown ? "\n" : "", size, own);
+        warn_if_unsaved(own);
     } else if (strcmp(command, "put") == 0) {
         char *local = next_token(&rest);
-        const char *remote = *rest ? rest : local;
+        const char *remote = *rest ? last_token(&rest) : base_name(local);
         char *data;
         size_t size;
         int shown = 0;
@@ -1044,8 +1079,9 @@ static void sftp_command(sftp_t *s, char *cwd, size_t cwd_size, char *line)
             kprintf("Aufruf: put <datei hier> [name auf dem server]\n");
             return;
         }
-        if (fs_read(local, &data, &size) != FS_OK) {
-            kprintf("Datei nicht gefunden: %s\n", local);
+        int err = fs_resolve(sh->folder, local, own) ? fs_read(own, &data, &size) : FS_ERR_LONG;
+        if (err != FS_OK) {
+            kprintf("%s: %s\n", local, fs_error_text(err));
             return;
         }
         sftp_join(cwd, remote, path, sizeof(path));
@@ -1078,7 +1114,9 @@ static void sftp_command(sftp_t *s, char *cwd, size_t cwd_size, char *line)
         if (!sftp_rename(s, path, other))
             kprintf("Fehler: %s\n", sftp_error(s));
     } else if (strcmp(command, "lls") == 0) {
-        cmd_ls(NULL, rest);
+        cmd_ls(sh, rest);
+    } else if (strcmp(command, "lcd") == 0) {
+        cmd_cd(sh, rest);
     } else {
         kprintf("Befehle auf dem Server:\n"
                 "  ls [ordner]            auflisten\n"
@@ -1088,14 +1126,13 @@ static void sftp_command(sftp_t *s, char *cwd, size_t cwd_size, char *line)
                 "  rm <datei>             Datei löschen\n"
                 "  mkdir / rmdir <ordner> Ordner anlegen / leeren Ordner löschen\n"
                 "  mv <alt> <neu>         umbenennen\n"
-                "  lls                    eigene Dateien auflisten\n"
+                "  lls, lcd <ordner>      eigene Dateien auflisten, eigenen Ordner wechseln\n"
                 "  ende                   Verbindung trennen\n");
     }
 }
 
 static void cmd_sftp(shell_t *sh, char *args)
 {
-    (void)sh;
     char *target = next_token(&args);
     char *at = NULL, *colon = NULL;
     for (char *p = target; *p; p++) {
@@ -1160,7 +1197,7 @@ static void cmd_sftp(shell_t *sh, char *args)
             strcmp(line, "quit") == 0 || strcmp(line, "bye") == 0)
             break;
         history_add(session, line);
-        sftp_command(s, cwd, sizeof(cwd), line);
+        sftp_command(sh, s, cwd, sizeof(cwd), line);
     }
     if (!sftp_alive(s))
         kprintf("Die Verbindung ist beendet: %s\n", sftp_error(s));
@@ -1172,53 +1209,126 @@ static void cmd_sftp(shell_t *sh, char *args)
 
 /* --- Dateien ---------------------------------------------------------------------- */
 
-/* Hinweis, wenn eine Datei nicht auf dem Stick gesichert werden konnte. */
-static void warn_if_unsaved(const char *name)
+/* Hinweis, wenn etwas nicht auf dem Stick gesichert werden konnte. */
+static void warn_if_unsaved(const char *path)
 {
-    const file_t *f = fs_find(name);
+    const file_t *f = fs_find(path);
     if (!f || f->saved)
         return;
     console_set_color(COLOR_YELLOW);
     kprintf(storage_available()
                 ? "Hinweis: %s konnte nicht auf dem Datenträger gesichert werden.\n"
                 : "Hinweis: %s liegt nur im Arbeitsspeicher - kein Datenträger zum "
-                  "Sichern gefunden.\n", f->name);
+                  "Sichern gefunden.\n", f->path);
     console_set_color(COLOR_DEFAULT);
+}
+
+/* Meldet, warum etwas mit einer Datei nicht ging. */
+static void file_error(int err, const char *name)
+{
+    if (err == FS_ERR_NOT_FOUND)
+        kprintf("Datei nicht gefunden: %s\n", name);
+    else if (err == FS_ERR_IS_FOLDER)
+        kprintf("%s ist ein Ordner.\n", name);
+    else if (err == FS_ERR_NAME)
+        kprintf("Ungültiger Name (höchstens %d Zeichen, ohne / \\ : * ? \" < > |).\n",
+                FS_NAME_MAX - 1);
+    else if (err == FS_ERR_FULL)
+        kprintf("Es gibt schon %d Dateien und Ordner - mehr geht nicht.\n", FS_MAX_FILES);
+    else
+        kprintf("%s: %s.\n", name, fs_error_text(err));
+}
+
+static void ls_line(const listed_t *item, const char *note)
+{
+    if (item->folder)
+        kprintf("%14s  %s/%s\n", "<Ordner>", item->name, note);
+    else
+        kprintf("%8u Bytes  %s%s\n", (uint32_t)item->size, item->name, note);
 }
 
 static void cmd_ls(shell_t *sh, char *args)
 {
-    (void)sh;
-    (void)args;
-    int count = 0;
-    for (int i = 0; i < FS_MAX_FILES; i++) {
-        const file_t *f = fs_entry(i);
-        if (!f)
-            continue;
-        kprintf("%8u Bytes  %s%s\n", (uint32_t)f->size, f->name,
-                f->saved || f->builtin ? "" : "   (nicht gesichert)");
-        count++;
+    char path[FS_PATH_MAX];
+    char *name = last_token(&args);
+    if (!path_from(sh, name, path))
+        return;
+    if (!fs_is_folder(path)) {
+        const file_t *f = fs_find(path);
+        if (f)
+            kprintf("%8u Bytes  %s\n", (uint32_t)f->size, f->path);
+        else
+            kprintf("Ordner nicht gefunden: %s\n", name);
+        return;
     }
-    kprintf("%d Datei(en)%s\n", count,
-            storage_available() ? ", gesichert auf dem Datenträger im Ordner "
-                                  STORAGE_FILES
-                                : " - kein Datenträger zum Sichern gefunden");
+    listed_t *items = kmalloc(FS_MAX_FILES * sizeof(*items));
+    if (!items) {
+        kprintf("Nicht genug Speicher.\n");
+        return;
+    }
+    int count = list_folder(path, false, SORT_NAME, false, items, FS_MAX_FILES), folders = 0;
+    for (int i = 0; i < count; i++) {
+        folders += items[i].folder;
+        ls_line(&items[i], items[i].saved || items[i].builtin ? "" : "   (nicht gesichert)");
+    }
+    kfree(items);
+    kprintf("%d Datei(en)", count - folders);
+    if (folders)
+        kprintf(", %d Ordner", folders);
+    if (storage_available())
+        kprintf(", gesichert auf dem Datenträger im Ordner %s%s%s\n", STORAGE_FILES,
+                *path ? "/" : "", path);
+    else
+        kprintf(" - kein Datenträger zum Sichern gefunden\n");
+    int unseen = fs_unseen(path, false);
+    if (unseen)
+        kprintf("%d weitere lassen sich nicht anzeigen (zu viele oder zu langer Name).\n", unseen);
+}
+
+static void cmd_cd(shell_t *sh, char *args)
+{
+    char path[FS_PATH_MAX];
+    char *name = last_token(&args);
+    if (!path_from(sh, *name ? name : "/", path))
+        return;
+    const file_t *f = fs_find(path);
+    if (!fs_is_folder(path))
+        kprintf(f ? "%s ist kein Ordner.\n" : "Ordner nicht gefunden: %s\n", name);
+    else
+        strlcpy(sh->folder, f ? f->path : "", sizeof(sh->folder));
+}
+
+static void cmd_mkdir(shell_t *sh, char *args)
+{
+    char path[FS_PATH_MAX];
+    char *name = last_token(&args);
+    if (!*name) {
+        kprintf("Aufruf: mkdir <ordner>\n");
+        return;
+    }
+    if (!path_from(sh, name, path))
+        return;
+    int err = fs_make_folder(path);
+    if (err != FS_OK)
+        file_error(err, name);
+    else
+        warn_if_unsaved(path);
 }
 
 static void cmd_cat(shell_t *sh, char *args)
 {
-    (void)sh;
-    char *name = next_token(&args);
+    char *name = last_token(&args), path[FS_PATH_MAX];
     if (!*name) {
         kprintf("Aufruf: cat <datei>\n");
         return;
     }
+    if (!path_from(sh, name, path))
+        return;
     char *data;
     size_t size;
-    int err = fs_read(name, &data, &size);
+    int err = fs_read(path, &data, &size);
     if (err != FS_OK) {
-        kprintf(err == FS_ERR_NOT_FOUND ? "Datei nicht gefunden: %s\n"
-                                        : "Nicht genug Speicher für %s.\n", name);
+        file_error(err, name);
         return;
     }
     console_write(data, size);
@@ -1229,13 +1339,18 @@ static void cmd_cat(shell_t *sh, char *args)
 
 static void cmd_sha256(shell_t *sh, char *args)
 {
-    (void)sh;
-    char *name = next_token(&args);
+    char *name = last_token(&args), path[FS_PATH_MAX];
     char *data;
     size_t size;
-    if (!*name || fs_read(name, &data, &size) != FS_OK) {
-        kprintf(*name ? "Datei nicht gefunden: %s\n" : "Aufruf: sha256 <datei>\n",
-                name);
+    if (!*name) {
+        kprintf("Aufruf: sha256 <datei>\n");
+        return;
+    }
+    if (!path_from(sh, name, path))
+        return;
+    int err = fs_read(path, &data, &size);
+    if (err != FS_OK) {
+        file_error(err, name);
         return;
     }
     uint8_t hash[32];
@@ -1246,111 +1361,166 @@ static void cmd_sha256(shell_t *sh, char *args)
     kprintf("  %s\n", name);
 }
 
-static void write_file(char *args, bool append)
+static void write_file(const shell_t *sh, char *args, bool append)
 {
-    char *name = next_token(&args);
+    char *name = next_token(&args), path[FS_PATH_MAX];
     if (!*name || !*args) {
         kprintf("Aufruf: %s <datei> <text>\n", append ? "append" : "write");
         return;
     }
+    if (!path_from(sh, name, path))
+        return;
     /* Text und Zeilenende in einem Rutsch - sonst würde zweimal gesichert. */
     char text[LINE_MAX + 1];
     ksnprintf(text, sizeof(text), "%s\n", args);
-    int err = fs_write(name, text, strlen(text), append);
-
-    switch (err) {
-    case FS_OK:
-        warn_if_unsaved(name);
-        break;
-    case FS_ERR_NAME:
-        kprintf("Ungültiger Dateiname (höchstens %d Zeichen, ohne / \\ : * ? \" < > |).\n",
-                FS_NAME_MAX - 1);
-        break;
-    case FS_ERR_FULL:
-        kprintf("Es gibt schon %d Dateien - mehr geht nicht.\n", FS_MAX_FILES);
-        break;
-    default:
-        kprintf("Fehler: %s.\n", fs_error_text(err));
-        break;
-    }
+    int err = fs_write(path, text, strlen(text), append);
+    if (err == FS_OK)
+        warn_if_unsaved(path);
+    else
+        file_error(err, name);
 }
 
 static void cmd_write(shell_t *sh, char *args)
 {
-    (void)sh;
-    write_file(args, false);
+    write_file(sh, args, false);
 }
 
 static void cmd_append(shell_t *sh, char *args)
 {
-    (void)sh;
-    write_file(args, true);
+    write_file(sh, args, true);
 }
 
 static void cmd_rm(shell_t *sh, char *args)
 {
-    (void)sh;
-    char *name = next_token(&args);
+    char *name = last_token(&args), path[FS_PATH_MAX];
     if (!*name) {
         kprintf("Aufruf: rm <datei>\n");
         return;
     }
-    if (fs_remove(name) != FS_OK)
-        kprintf("Datei nicht gefunden: %s\n", name);
+    if (!path_from(sh, name, path))
+        return;
+    int err = fs_remove(path);
+    if (err == FS_ERR_NOT_EMPTY)
+        kprintf("Der Ordner ist nicht leer. Samt Inhalt nimmt ihn: papierkorb hinein %s\n", name);
+    else if (err != FS_OK)
+        file_error(err, name);
 }
 
 static void cmd_ren(shell_t *sh, char *args)
 {
-    (void)sh;
-    char *name = next_token(&args);
-    char *to = next_token(&args);
-    if (!*name || !*to) {
+    char from[FS_PATH_MAX], folder[FS_PATH_MAX], to[FS_PATH_MAX];
+    char *name = next_token(&args), *new_name = last_token(&args);
+    if (!*name || !*new_name) {
         kprintf("Aufruf: ren <datei> <neuer name>\n");
         return;
     }
-    int err = fs_rename(name, to);
+    if (fs_base_name(new_name) != new_name) {
+        kprintf("Das ist kein Name, sondern ein Pfad - zum Verschieben gibt es mv.\n");
+        return;
+    }
+    if (!path_from(sh, name, from))
+        return;
+    fs_parent(from, folder);
+    int err = fs_join(folder, new_name, to) ? fs_move(from, to) : FS_ERR_LONG;
     if (err != FS_OK) {
         kprintf("Umbenennen geht nicht: %s\n", fs_error_text(err));
         return;
     }
-    kprintf("%s heißt jetzt %s.\n", name, to);
+    kprintf("%s heißt jetzt %s.\n", name, new_name);
     warn_if_unsaved(to);
+}
+
+/* mv und cp: Ist das Ziel ein vorhandener Ordner, kommt es dort hinein. */
+static void move_or_copy(const shell_t *sh, char *args, bool move)
+{
+    char from[FS_PATH_MAX], to[FS_PATH_MAX];
+    char *source = next_token(&args), *target = last_token(&args);
+    if (!*source || !*target) {
+        kprintf("Aufruf: %s <datei oder ordner> <ziel>\n", move ? "mv" : "cp");
+        return;
+    }
+    if (!path_from(sh, source, from) || !path_from(sh, target, to))
+        return;
+    int err = FS_OK;
+    if (!*from)
+        err = FS_ERR_INSIDE;            /* die oberste Ebene selbst */
+    else if (fs_is_folder(to) && !fat_same_name(from, to) &&
+             !fs_join(to, fs_base_name(from), to))
+        err = FS_ERR_LONG;
+    if (err == FS_OK)
+        err = move ? fs_move(from, to) : fs_copy(from, to);
+    if (err != FS_OK) {
+        kprintf("%s geht nicht: %s\n", move ? "Verschieben" : "Kopieren", fs_error_text(err));
+        return;
+    }
+    kprintf("%s nach /%s\n", move ? "Verschoben" : "Kopiert", to);
+    warn_if_unsaved(to);
+}
+
+static void cmd_mv(shell_t *sh, char *args)
+{
+    move_or_copy(sh, args, true);
+}
+
+static void cmd_cp(shell_t *sh, char *args)
+{
+    move_or_copy(sh, args, false);
+}
+
+static void show_trash(void)
+{
+    int files = 0, folders = 0;
+    for (int i = 0; i < FS_MAX_FILES; i++) {
+        char origin[FS_PATH_MAX], note[FS_PATH_MAX + 16] = "";
+        const file_t *f = fs_trash_entry(i);
+        if (!f)
+            continue;
+        listed_t item = { .folder = f->folder, .size = f->size };
+        strlcpy(item.name, f->path, sizeof(item.name));
+        fs_trash_origin(i, origin);
+        fs_parent(origin, origin);
+        if (*origin)
+            ksnprintf(note, sizeof(note), "   (aus %s)", origin);
+        ls_line(&item, note);
+        folders += item.folder;
+        files += !item.folder;
+    }
+    kprintf("%d Datei(en)", files);
+    if (folders)
+        kprintf(" und %d Ordner", folders);
+    kprintf(" im Papierkorb\n");
 }
 
 static void cmd_trash(shell_t *sh, char *args)
 {
-    (void)sh;
+    char path[FS_PATH_MAX];
     char *what = next_token(&args);
-    char *name = next_token(&args);
+    char *name = last_token(&args);
     if (!*what) {
-        int count = 0;
-        for (int i = 0; i < FS_MAX_FILES; i++) {
-            const file_t *f = fs_trash_entry(i);
-            if (!f)
-                continue;
-            kprintf("%8u Bytes  %s\n", (uint32_t)f->size, f->name);
-            count++;
-        }
-        kprintf("%d Datei(en) im Papierkorb\n", count);
+        show_trash();
     } else if (strcmp(what, "leeren") == 0) {
-        kprintf("%d Datei(en) endgültig gelöscht.\n", fs_empty_trash());
+        int left, gone = fs_empty_trash(&left);
+        kprintf("Papierkorb geleert (%d endgültig gelöscht).\n", gone);
+        if (left)
+            kprintf("%d ließ sich nicht löschen: %s.\n", left, fs_error_text(FS_ERR_UNSEEN));
     } else if (*name && strcmp(what, "hinein") == 0) {
-        int err = fs_trash(name);
+        if (!path_from(sh, name, path))
+            return;
+        int err = fs_trash(path);
         if (err == FS_OK)
             kprintf("%s liegt im Papierkorb.\n", name);
         else
             kprintf("Das geht nicht: %s\n", fs_error_text(err));
     } else if (*name && strcmp(what, "zurück") == 0) {
-        char restored[FS_NAME_MAX];
-        int err = fs_restore(name, restored);
+        int err = fs_restore(name, path);
         if (err == FS_OK)
-            kprintf("%s ist wieder da.\n", restored);
+            kprintf("%s ist wieder da.\n", path);
         else
             kprintf("Das geht nicht: %s\n", fs_error_text(err));
     } else {
         kprintf("Aufruf: papierkorb                    zeigt, was darin liegt\n"
-                "        papierkorb hinein <datei>     legt eine Datei hinein\n"
-                "        papierkorb zurück <datei>     holt sie wieder heraus\n"
+                "        papierkorb hinein <datei>     legt eine Datei oder einen Ordner hinein\n"
+                "        papierkorb zurück <datei>     holt sie dorthin zurück, wo sie war\n"
                 "        papierkorb leeren             löscht alles darin endgültig\n");
     }
 }
@@ -1361,7 +1531,7 @@ static void cmd_keymap(shell_t *sh, char *args)
     char *name = next_token(&args);
     if (!*name)
         kprintf("Aktuelle Tastaturbelegung: %s\n", keyboard_layout_name());
-    else if (keyboard_set_layout(name))
+    else if (setting_set_name(SET_KEYBOARD, name))
         kprintf("Tastaturbelegung: %s\n", name);
     else
         kprintf("Unbekannte Belegung. Verfügbar: de, us\n");
@@ -1469,13 +1639,17 @@ static const struct command commands[] = {
     { "update",   "update",              "Nach Updates suchen (fragt vor der Installation)", cmd_update },
     { "news",     "news",                "Was ist neu in dieser Version", cmd_news },
     { "disk",     "disk",                "Datenträger anzeigen", cmd_disk },
-    { "ls",       "ls",                  "Dateien auflisten", cmd_ls },
+    { "ls",       "ls [ordner]",         "Dateien und Ordner auflisten", cmd_ls },
+    { "cd",       "cd [ordner]",         "Ordner wechseln (.. geht eine Ebene hoch)", cmd_cd },
+    { "mkdir",    "mkdir <ordner>",      "Ordner anlegen", cmd_mkdir },
     { "cat",      "cat <datei>",         "Datei anzeigen", cmd_cat },
     { "edit",     "edit [datei]",        "Datei im Texteditor öffnen", cmd_edit },
     { "write",    "write <datei> <text>", "Datei (über)schreiben", cmd_write },
     { "append",   "append <datei> <text>", "Zeile an Datei anhängen", cmd_append },
-    { "rm",       "rm <datei>",          "Datei endgültig löschen", cmd_rm },
-    { "ren",      "ren <datei> <neu>",   "Datei umbenennen", cmd_ren },
+    { "rm",       "rm <datei>",          "Datei oder leeren Ordner endgültig löschen", cmd_rm },
+    { "ren",      "ren <datei> <neu>",   "Datei oder Ordner umbenennen", cmd_ren },
+    { "mv",       "mv <datei> <ziel>",   "Datei oder Ordner verschieben", cmd_mv },
+    { "cp",       "cp <datei> <ziel>",   "Datei oder Ordner kopieren", cmd_cp },
     { "papierkorb", "papierkorb [hinein|zurück <datei>|leeren]", "Gelöschtes zeigen, zurückholen", cmd_trash },
     { "sha256",   "sha256 <datei>",      "Prüfsumme einer Datei", cmd_sha256 },
     { "echo",     "echo <text>",         "Text ausgeben", cmd_echo },
@@ -1520,7 +1694,7 @@ bool shell_command_info(int index, const char **usage, const char **help)
 shell_risk_t shell_command_risk(const char *line)
 {
     static const char *const safe[] = {
-        "help", "hilfe", "?", "info", "mem", "uptime", "date", "ps", "ls", "cat",
+        "help", "hilfe", "?", "info", "mem", "uptime", "date", "ps", "ls", "cd", "cat",
         "sha256", "disk", "news", "echo", "history", "start", "log", NULL,
     };
     /*
@@ -1647,7 +1821,7 @@ void shell_run(void)
     for (;;) {
         char copy[LINE_MAX];
 
-        prompt();
+        prompt(sh);
         if (!read_line(sh))
             break;
 

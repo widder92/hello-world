@@ -676,6 +676,7 @@ static struct {
 
 static int volume = 70;                 /* 0 bis 100 */
 static bool settings_dirty;
+static uint64_t settings_changed_at;    /* nicht jeden Schritt eines Reglers einzeln sichern */
 static uint32_t sound_pid;
 
 /* Füllt count Abtastwert-Paare ab der Schreibstelle; liefert, ob noch etwas klingt. */
@@ -739,7 +740,7 @@ static void sound_task(void *arg)
             load_settings();
             loaded = true;
         }
-        if (settings_dirty && storage_available()) {
+        if (settings_dirty && storage_available() && time_ms() - settings_changed_at > 400) {
             char text[8];
             settings_dirty = false;
             int n = ksnprintf(text, sizeof(text), "%d\n", volume);
@@ -854,5 +855,6 @@ int sound_volume(void)
 void sound_set_volume(int percent)
 {
     volume = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+    settings_changed_at = time_ms();
     settings_dirty = true;
 }

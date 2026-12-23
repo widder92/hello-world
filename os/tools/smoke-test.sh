@@ -65,7 +65,7 @@ expect "Multitasking gestartet" 30
 expect "helloos> " 30
 
 printf 'info\nmem\ndate\n' >&3
-expect "HelloOS 0.28 (x86-64, UEFI"
+expect "HelloOS 0.29 (x86-64, UEFI"
 expect "Speicherkarte der Firmware"
 
 printf 'write test.txt Hallo Welt\nappend test.txt Zeile zwei\ncat test.txt\nls\n' >&3
@@ -121,6 +121,25 @@ expect "2 Datei(en), gesichert auf dem Datenträger"
 printf 'write weg.txt doch noch gebraucht\npapierkorb hinein weg.txt\n' >&3
 expect "weg.txt liegt im Papierkorb"
 
+# ... auch in Unterordnern; dazu Verschieben, Kopieren und Namen mit Leerzeichen
+printf 'mkdir Urlaub\ncd Urlaub\nmkdir "Alte Listen"\nwrite "Alte Listen/packen.txt" Zelt und Kocher\n' >&3
+expect "helloos:Urlaub> "
+printf 'cp "Alte Listen/packen.txt" neu.txt\nmv neu.txt /\ncd ..\nren neu.txt plan.txt\nls\n' >&3
+expect "Kopiert nach /Urlaub/neu.txt"
+expect "Verschoben nach /neu.txt"
+expect "<Ordner>  Urlaub/"
+expect "3 Datei(en), 1 Ordner, gesichert auf dem Datenträger"
+printf 'rm Urlaub\nmv Urlaub "Urlaub/Alte Listen"\ncat Urlaub\n' >&3
+expect "Der Ordner ist nicht leer"
+expect "Verschieben geht nicht"
+expect "Urlaub ist ein Ordner"
+printf 'mkdir Kram\nwrite Kram/zettel.txt im Papierkorb\npapierkorb hinein Kram\npapierkorb\n' >&3
+expect "1 Datei(en) und 1 Ordner im Papierkorb"
+
+# Einstellungen gelten auch nach dem nächsten Start
+printf 'keymap us\n' >&3
+expect "Tastaturbelegung: us"
+
 printf 'shutdown\n' >&3
 expect "System wird heruntergefahren"
 if wait "$QEMU_PID"; then
@@ -134,10 +153,15 @@ fi
 echo "Starte HelloOS ein zweites Mal ..."
 exec 3>&-
 start_qemu "$@"
-expect "Dateien: 1 vom USB-Stick geladen" 120
-printf 'cat bleibt.txt\npapierkorb zurück weg.txt\ncat weg.txt\nshutdown\n' >&3
+expect "Dateien: 3 vom USB-Stick geladen" 120
+printf 'cat bleibt.txt\npapierkorb zurück weg.txt\ncat weg.txt\n' >&3
 expect "^dauerhaft gespeichert"
 expect "^doch noch gebraucht"
+printf 'cat "urlaub/alte listen/packen.txt"\npapierkorb zurück Kram\ncat Kram/zettel.txt\nkeymap\n' >&3
+expect "^Zelt und Kocher"
+expect "^im Papierkorb"
+expect "Aktuelle Tastaturbelegung: us"
+printf 'shutdown\n' >&3
 expect "System wird heruntergefahren"
 wait "$QEMU_PID"
 

@@ -1,15 +1,16 @@
 /*
- * Dateiübertragung als Fenster: links die eigenen Dateien, rechts ein Ordner
- * auf dem Server (über SFTP, siehe sftp.h). Was dauert - verbinden, auflisten,
+ * Dateiübertragung als Fenster: links ein eigener Ordner, rechts einer auf
+ * dem Server (über SFTP, siehe sftp.h). Was dauert - verbinden, auflisten,
  * übertragen -, erledigt ein Helfer-Task, damit das Fenster bedienbar bleibt.
  */
 #include "apps.h"
 #include "console.h"
-#include "cpu.h"
 #include "fs.h"
 #include "gui.h"
 #include "input.h"
+#include "listing.h"
 #include "memory.h"
+#include "settings.h"
 #include "sftp.h"
 #include "storage.h"
 #include "sound.h"
@@ -65,12 +66,6 @@ typedef enum {
 } prompt_t;
 
 typedef struct {
-    char name[FS_NAME_MAX];
-    size_t size;
-    bool saved;
-} local_t;
-
-typedef struct {
     window_t *window;
     int width, height;
     bool closing;
@@ -90,13 +85,16 @@ typedef struct {
     char incoming_cwd[1024];
     bool incoming_ready;
 
-    local_t *local;
+    char folder[FS_PATH_MAX];           /* der eigene Ordner links */
+    listed_t *local;                    /* FS_MAX_FILES Plätze */
     int local_count, local_selected, local_top;
+    uint32_t local_generation;
 
     /* Laufender Auftrag */
     bool busy;
     job_t job;
     char job_name[256];
+    char job_folder[FS_PATH_MAX];       /* der eigene Ordner, für den der Auftrag gilt */
     bool job_directory;
     uint64_t progress_done, progress_total;
     uint64_t busy_since;
@@ -105,7 +103,7 @@ typedef struct {
     bool status_error;
 
     prompt_t prompt;
-    char prompt_line[2][140];
+    char prompt_line[2][320];
     char prompt_yes[20];
     job_t confirm_job;                  /* was nach "Ja" geschieht */
     bool confirm_local;                 /* ... oder: eigene Datei löschen */
@@ -184,7 +182,7 @@ static void remember_server(const app_t *app)
 static void worker(void *arg)
 {
     app_t *app = arg;
-    char path[1024], error[200];
+    char path[1024], error[200], own[FS_PATH_MAX];
     bool ok = false;
 
     switch (app->job) {
@@ -231,7 +229,8 @@ static void worker(void *arg)
         ok = sftp_download(app->sftp, path, FS_FILE_MAX, &data, &size, progress, app);
         if (!ok)
             break;
-        int err = fs_write(app->job_name, data, size, false);
+        int err = fs_join(app->job_folder, app->job_name, own)
+                      ? fs_write(own, data, size, false) : FS_ERR_LONG;
         kfree(data);
         if (err != FS_OK) {
             set_status(app, true, "%s ließ sich hier nicht speichern: %s",
@@ -239,7 +238,7 @@ static void worker(void *arg)
             ok = true;                  /* kein Fehler der Verbindung */
             break;
         }
-        const file_t *f = fs_find(app->job_name);
+        const file_t *f = fs_find(own);
         set_status(app, !(f && f->saved), f && f->saved
                        ? "%s geholt (%zu Bytes)"
                        : "%s geholt (%zu Bytes) - aber nur im Arbeitsspeicher, kein Datenträger",
@@ -249,8 +248,11 @@ static void worker(void *arg)
     case JOB_UPLOAD: {
         char *data;
         size_t size;
-        if (fs_read(app->job_name, &data, &size) != FS_OK) {
-            set_status(app, true, "%s lässt sich nicht lesen", app->job_name);
+        int err = fs_join(app->job_folder, app->job_name, own) ? fs_read(own, &data, &size)
+                                                               : FS_ERR_LONG;
+        if (err != FS_OK) {
+            set_status(app, true, "%s lässt sich nicht lesen: %s", app->job_name,
+                       fs_error_text(err));
             ok = true;
             break;
         }
@@ -305,6 +307,7 @@ static void start_job(app_t *app, job_t job, const char *name, bool directory)
         return;
     app->job = job;
     strlcpy(app->job_name, name ? name : "", sizeof(app->job_name));
+    strlcpy(app->job_folder, app->folder, sizeof(app->job_folder));
     app->job_directory = directory;
     app->progress_done = app->progress_total = 0;
     app->busy = true;
@@ -319,23 +322,33 @@ static void start_job(app_t *app, job_t job, const char *name, bool directory)
 
 static void refresh_local(app_t *app)
 {
-    int n = 0;
-    for (int i = 0; i < FS_MAX_FILES; i++) {
-        const file_t *f = fs_entry(i);
-        if (!f)
-            continue;
-        uint64_t flags = irq_save();    /* Name und Größe zusammenhängend lesen */
-        if (f->used) {
-            strlcpy(app->local[n].name, f->name, FS_NAME_MAX);
-            app->local[n].size = f->size;
-            app->local[n].saved = f->saved || f->builtin;
-            n++;
-        }
-        irq_restore(flags);
-    }
-    app->local_count = n;
-    if (app->local_selected >= n)
-        app->local_selected = n ? n - 1 : 0;
+    if (app->local_generation == fs_generation())
+        return;
+    app->local_generation = fs_generation();
+    while (!fs_is_folder(app->folder))  /* gelöscht oder umbenannt */
+        fs_parent(app->folder, app->folder);
+    app->local_count = list_folder(app->folder, false, SORT_NAME, false, app->local, FS_MAX_FILES);
+}
+
+static void show_local(app_t *app, const char *folder)
+{
+    strlcpy(app->folder, folder, sizeof(app->folder));
+    app->local_selected = app->local_top = 0;
+    app->local_generation = fs_generation() - 1;
+    refresh_local(app);
+}
+
+/* Auch links ist Zeile 0 in einem Unterordner "..". */
+static int local_rows(const app_t *app)
+{
+    return app->local_count + (*app->folder ? 1 : 0);
+}
+
+static const listed_t *local_entry(const app_t *app, int row)
+{
+    if (*app->folder)
+        row--;
+    return row >= 0 && row < app->local_count ? &app->local[row] : NULL;
 }
 
 /* Zeile 0 des Server-Ordners ist ".." (außer ganz oben). */
@@ -485,7 +498,7 @@ static void draw(app_t *app)
 {
     static const char *const hint[FIELDS] = { "Server", "Port 22", "Benutzer", "Passwort" };
     surface_t *s = window_surface(app->window);
-    char text[240], detail[32];
+    char text[FS_PATH_MAX + 80], detail[32];
 
     gfx_fill(s, 0, 0, WIDTH, HEIGHT, C_BACKGROUND);
 
@@ -525,16 +538,19 @@ static void draw(app_t *app)
     ui_button(s, connect_rect(), app->connected ? "Trennen" : "Verbinden", !app->connected);
 
     /* Links: eigene Dateien */
-    draw_pane(app, s, LEFT_X, storage_available() ? "Eigene Dateien"
-                                             : "Eigene Dateien (nur Arbeitsspeicher!)",
-              app->focus == FOCUS_LOCAL);
-    clamp(app, app->local_count, &app->local_selected, &app->local_top);
-    for (int row = 0; row < ROWS && app->local_top + row < app->local_count; row++) {
-        const local_t *f = &app->local[app->local_top + row];
-        format_size(f->size, detail, sizeof(detail));
-        draw_row(app, s, LEFT_X, row, f->name, detail,
-                 app->local_top + row == app->local_selected,
-                 app->focus == FOCUS_LOCAL, f->saved ? C_TEXT : C_ERROR);
+    ksnprintf(text, sizeof(text), "%s%s", *app->folder ? app->folder : "Eigene Dateien",
+              storage_available() ? "" : " (nur Arbeitsspeicher!)");
+    draw_pane(app, s, LEFT_X, text, app->focus == FOCUS_LOCAL);
+    clamp(app, local_rows(app), &app->local_selected, &app->local_top);
+    for (int row = 0; row < ROWS && app->local_top + row < local_rows(app); row++) {
+        int index = app->local_top + row;
+        const listed_t *f = local_entry(app, index);
+        strlcpy(detail, f && f->folder ? "Ordner" : "eine Ebene höher", sizeof(detail));
+        if (f && !f->folder)
+            format_size(f->size, detail, sizeof(detail));
+        draw_row(app, s, LEFT_X, row, f ? f->name : "..", detail, index == app->local_selected,
+                 app->focus == FOCUS_LOCAL,
+                 !f || f->folder ? C_FOLDER : f->saved || f->builtin ? C_TEXT : C_ERROR);
     }
 
     /* Rechts: der Server */
@@ -583,8 +599,11 @@ static void draw(app_t *app)
         gfx_text(s, WIDTH - MARGIN - 28 * FONT_W, STATUS_Y + 6,
                  "Enter anlegen   Esc abbrechen", C_MUTED, false);
     } else if (app->prompt != PROMPT_NONE) {
-        gfx_text(s, MARGIN, STATUS_Y - 2, app->prompt_line[0], C_TEXT, true);
-        gfx_text(s, MARGIN, STATUS_Y + 16, app->prompt_line[1], C_TEXT, false);
+        int columns = (yes_rect(app).x - 2 * MARGIN) / FONT_W;
+        fit(app->prompt_line[0], columns, text, sizeof(text));
+        gfx_text(s, MARGIN, STATUS_Y - 2, text, C_TEXT, true);
+        fit(app->prompt_line[1], columns, text, sizeof(text));
+        gfx_text(s, MARGIN, STATUS_Y + 16, text, C_TEXT, false);
         ui_button(s, yes_rect(app), app->prompt_yes, true);
         ui_button(s, no_rect(app), "Abbrechen", false);
     } else if (app->busy && app->progress_total > 0) {
@@ -611,10 +630,9 @@ static void draw(app_t *app)
 
 /* --- Aktionen ---------------------------------------------------------------------------------- */
 
-static const local_t *selected_local(const app_t *app)
+static const listed_t *selected_local(const app_t *app)
 {
-    return app->local_selected < app->local_count ? &app->local[app->local_selected]
-                                                  : NULL;
+    return local_entry(app, app->local_selected);
 }
 
 static void ask(app_t *app, job_t job, const char *yes, const char *line0,
@@ -655,10 +673,14 @@ static void action_connect(app_t *app)
 
 static void action_upload(app_t *app)
 {
-    const local_t *f = selected_local(app);
-    char line[140];
+    const listed_t *f = selected_local(app);
+    char line[320];
     if (!need_connection(app) || !f)
         return;
+    if (f->folder) {
+        set_status(app, true, "Ordner lassen sich nicht als Ganzes hochladen - nur einzelne Dateien");
+        return;
+    }
     strlcpy(app->job_name, f->name, sizeof(app->job_name));
     for (int i = 0; i < app->remote_count; i++) {
         if (strcmp(app->remote[i].name, f->name) == 0) {
@@ -674,7 +696,7 @@ static void action_upload(app_t *app)
 static void action_download(app_t *app)
 {
     const sftp_entry_t *e = remote_entry(app, app->remote_selected);
-    char line[140];
+    char line[320];
     if (!need_connection(app) || !e)
         return;
     if (e->directory) {
@@ -682,8 +704,14 @@ static void action_download(app_t *app)
         return;
     }
     strlcpy(app->job_name, e->name, sizeof(app->job_name));
-    if (fs_find(e->name)) {
-        ksnprintf(line, sizeof(line), "%s gibt es bei den eigenen Dateien schon.", e->name);
+    char own[FS_PATH_MAX];
+    const file_t *there = fs_join(app->folder, e->name, own) ? fs_find(own) : NULL;
+    if (there && there->folder) {
+        set_status(app, true, "Hier heißt schon ein Ordner %s", e->name);
+        return;
+    }
+    if (there) {
+        ksnprintf(line, sizeof(line), "%s gibt es in diesem Ordner schon.", e->name);
         ask(app, JOB_DOWNLOAD, "Ersetzen", line, "Die eigene Fassung wird überschrieben.");
         return;
     }
@@ -703,29 +731,42 @@ static void action_open_remote(app_t *app)
         action_download(app);
 }
 
+/* Öffnet links einen Ordner oder bearbeitet eine Datei. */
 static void action_edit(app_t *app)
 {
-    const local_t *f = selected_local(app);
-    if (f && !gui_launch_with("editor", f->name))
+    char path[FS_PATH_MAX];
+    const listed_t *f = selected_local(app);
+    if (app->local_selected >= local_rows(app))
+        return;
+    if (!f) {
+        fs_parent(app->folder, path);
+        show_local(app, path);
+    } else if (!fs_join(app->folder, f->name, path)) {
+        set_status(app, true, "Der Pfad ist zu lang");
+    } else if (f->folder) {
+        show_local(app, path);
+    } else if (!gui_launch_with("editor", path)) {
         set_status(app, true, "Der Editor ließ sich nicht starten");
+    }
 }
 
 static void action_delete_local(app_t *app)
 {
-    const local_t *f = selected_local(app);
-    char line[140];
+    const listed_t *f = selected_local(app);
+    char line[320];
     if (!f)
         return;
     strlcpy(app->job_name, f->name, sizeof(app->job_name));
-    ksnprintf(line, sizeof(line), "Eigene Datei %s löschen?", f->name);
-    ask(app, JOB_DELETE, "Löschen", line, "Sie wird auch vom Datenträger entfernt.");
+    ksnprintf(line, sizeof(line), f->folder ? "Eigenen Ordner %s mit allem darin löschen?"
+                                            : "Eigene Datei %s löschen?", f->name);
+    ask(app, JOB_DELETE, "Löschen", line, "Aus dem Papierkorb lässt sich das zurückholen.");
     app->confirm_local = true;
 }
 
 static void action_delete_remote(app_t *app)
 {
     const sftp_entry_t *e = remote_entry(app, app->remote_selected);
-    char line[140];
+    char line[320];
     if (!need_connection(app) || !e)
         return;
     strlcpy(app->job_name, e->name, sizeof(app->job_name));
@@ -740,10 +781,13 @@ static void confirmed(app_t *app)
 {
     app->prompt = PROMPT_NONE;
     if (app->confirm_local) {
-        if (fs_remove(app->job_name) == FS_OK)
-            set_status(app, false, "%s gelöscht", app->job_name);
+        char path[FS_PATH_MAX];
+        int err = fs_join(app->folder, app->job_name, path) ? fs_trash(path) : FS_ERR_LONG;
+        if (err == FS_OK)
+            set_status(app, false, "%s liegt im Papierkorb", app->job_name);
         else
-            set_status(app, true, "%s ließ sich nicht löschen", app->job_name);
+            set_status(app, true, "%s ließ sich nicht löschen: %s", app->job_name,
+                       fs_error_text(err));
         return;
     }
     char name[256];
@@ -845,7 +889,7 @@ static void key_pressed(app_t *app, int key, int mods)
 
     bool local = app->focus == FOCUS_LOCAL;
     int *selected = local ? &app->local_selected : &app->remote_selected;
-    int count = local ? app->local_count : remote_rows(app);
+    int count = local ? local_rows(app) : remote_rows(app);
     switch (key) {
     case KEY_UP:        (*selected)--; break;
     case KEY_DOWN:      (*selected)++; break;
@@ -861,6 +905,14 @@ static void key_pressed(app_t *app, int key, int mods)
         else
             action_delete_remote(app);
         break;
+    case '\b':                          /* eine Ebene höher */
+        if (local && *app->folder) {
+            app->local_selected = 0;
+            action_edit(app);
+        } else if (!local && has_parent(app)) {
+            start_job(app, JOB_LIST, "..", true);
+        }
+        return;
     case '\n':
         if (local)
             action_edit(app);
@@ -918,7 +970,7 @@ static void mouse_pressed(app_t *app, int x, int y)
         return;
     int row = (y - LIST_Y) / ROW_H;
     int index = (pane == FOCUS_LOCAL ? app->local_top : app->remote_top) + row;
-    int count = pane == FOCUS_LOCAL ? app->local_count : remote_rows(app);
+    int count = pane == FOCUS_LOCAL ? local_rows(app) : remote_rows(app);
     app->focus = pane;
     if (index >= count)
         return;
@@ -929,7 +981,7 @@ static void mouse_pressed(app_t *app, int x, int y)
 
     uint64_t now = time_ms();
     bool twice = app->last_click_pane == pane && app->last_click_row == index &&
-                 now - app->last_click < 450;
+                 now - app->last_click < (uint64_t)setting(SET_DOUBLE_CLICK);
     app->last_click = twice ? 0 : now;
     app->last_click_pane = pane;
     app->last_click_row = index;
@@ -975,7 +1027,7 @@ void transfer_app(void *arg)
     if (app) {
         app->width = START_WIDTH;
         app->height = START_HEIGHT;
-        app->local = kmalloc(FS_MAX_FILES * sizeof(local_t));
+        app->local = kmalloc(FS_MAX_FILES * sizeof(listed_t));
         app->window = app->local ? window_create("Dateien übertragen", WIDTH, HEIGHT) : NULL;
     }
     if (!app || !app->window) {
@@ -988,6 +1040,7 @@ void transfer_app(void *arg)
     /* Kleiner als zu Beginn passt die Kopfzeile nicht mehr hinein. */
     window_set_resizable(app->window, START_WIDTH, 300);
     load_settings(app);
+    show_local(app, "");
 
     for (;;) {
         take_incoming(app);

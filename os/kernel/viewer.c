@@ -1,6 +1,7 @@
 /*
  * Bildanzeige: zeigt eine der eigenen Dateien (PNG, JPEG, GIF), in das
- * Fenster eingepasst; mit den Pfeiltasten geht es durch alle Bilder.
+ * Fenster eingepasst; mit den Pfeiltasten geht es durch alle Bilder, die im
+ * selben Ordner liegen.
  */
 #include "apps.h"
 #include "console.h"
@@ -11,6 +12,7 @@
 #include "image.h"
 #include "input.h"
 #include "memory.h"
+#include "settings.h"
 #include "string.h"
 
 #define BAR_H        40
@@ -24,7 +26,7 @@
 typedef struct {
     window_t *window;
     int width, height;
-    char name[FS_NAME_MAX];
+    char path[FS_PATH_MAX];
     image_t *image;                     /* in voller Größe */
     image_t *shown;                     /* auf das Fenster verkleinert */
     char error[80];
@@ -41,36 +43,55 @@ static rect_t next_rect(const viewer_t *v)
     return rect_make(v->width - 8 - 76, v->height - BAR_H + 6, 76, BAR_H - 12);
 }
 
+enum { CMD_WALLPAPER = 1, CMD_FILES };
+
 /*
- * Sucht das Nachbarbild in der sortierten Reihenfolge (direction -1 oder 1,
- * am Ende geht es von vorn los) und zählt dabei die Bilder.
+ * Sucht im selben Ordner das Nachbarbild in der sortierten Reihenfolge
+ * (direction -1 oder 1, am Ende geht es von vorn los) und zählt dabei die
+ * Bilder.
  */
 static bool find_neighbor(viewer_t *v, int direction, char *out)
 {
-    const char *best = NULL, *wrap = NULL;
+    char folder[FS_PATH_MAX];
+    const char *best = NULL, *wrap = NULL, *own = fs_base_name(v->path);
+    fs_parent(v->path, folder);
     v->count = 0;
     v->index = 1;
     for (int i = 0; i < FS_MAX_FILES; i++) {
         const file_t *f = fs_entry(i);
-        if (!f || !file_is_picture(f->name))
+        const char *name = f && !f->folder ? fs_child(f, folder) : NULL;
+        if (!name || !file_is_picture(name))
             continue;
         v->count++;
-        int order = file_name_compare(f->name, v->name) * direction;
-        if (file_name_compare(f->name, v->name) < 0)
+        int order = file_name_compare(name, own) * direction;
+        if (file_name_compare(name, own) < 0)
             v->index++;
-        if (order > 0 && (!best || file_name_compare(f->name, best) * direction < 0))
-            best = f->name;
-        if (order < 0 && (!wrap || file_name_compare(f->name, wrap) * direction < 0))
-            wrap = f->name;
+        if (order > 0 && (!best || file_name_compare(name, best) * direction < 0))
+            best = name;
+        if (order < 0 && (!wrap || file_name_compare(name, wrap) * direction < 0))
+            wrap = name;
     }
     if (!best)
         best = wrap;
-    if (best && out)
-        strlcpy(out, best, FS_NAME_MAX);
-    return best != NULL;
+    return best && (!out || fs_join(folder, best, out));
 }
 
-static void load(viewer_t *v, const char *name)
+/* Das erste Bild, das es überhaupt gibt - am liebsten eines auf der obersten Ebene */
+static bool find_any(viewer_t *v, char *out)
+{
+    if (find_neighbor(v, 1, out))
+        return true;
+    for (int i = 0; i < FS_MAX_FILES; i++) {
+        const file_t *f = fs_entry(i);
+        if (f && !f->folder && file_is_picture(f->path)) {
+            strlcpy(out, f->path, FS_PATH_MAX);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void load(viewer_t *v, const char *path)
 {
     char *data;
     size_t size;
@@ -80,10 +101,10 @@ static void load(viewer_t *v, const char *name)
     image_free(v->shown);
     v->image = v->shown = NULL;
     v->error[0] = '\0';
-    if (name != v->name)
-        strlcpy(v->name, name, sizeof(v->name));
+    if (path != v->path)
+        strlcpy(v->path, path, sizeof(v->path));
 
-    int err = fs_read(v->name, &data, &size);
+    int err = fs_read(v->path, &data, &size);
     if (err != FS_OK) {
         strlcpy(v->error, fs_error_text(err), sizeof(v->error));
     } else {
@@ -136,13 +157,13 @@ static void draw(viewer_t *v)
         ksnprintf(text, sizeof(text), "%d x %d Pixel   -   Bild %d von %d", v->image->width,
                   v->image->height, v->index, v->count);
     } else {
-        if (v->name[0])
+        if (v->path[0])
             ksnprintf(text, sizeof(text), "Das Bild lässt sich nicht anzeigen: %s.", v->error);
         else
             strlcpy(text, "Bei den eigenen Dateien liegt noch kein Bild.", sizeof(text));
         ui_text(s, (v->width - ui_text_width(text, false)) / 2, area_h / 2 - 8, text, C_WARN, false);
         text[0] = '\0';
-        if (v->name[0])
+        if (v->path[0])
             ksnprintf(text, sizeof(text), "Bild %d von %d", v->index, v->count);
     }
 
@@ -155,34 +176,45 @@ static void draw(viewer_t *v)
     window_invalidate(v->window, 0, 0, v->width, v->height);
 }
 
-static void show(viewer_t *v, const char *name)
+static void show(viewer_t *v, const char *path)
 {
-    load(v, name);
-    window_set_title(v->window, v->name);
+    load(v, path);
+    window_set_title(v->window, fs_base_name(v->path));
     draw(v);
 }
 
 static void step(viewer_t *v, int direction)
 {
-    char name[FS_NAME_MAX];
-    if (find_neighbor(v, direction, name))
-        show(v, name);
+    char path[FS_PATH_MAX];
+    if (find_neighbor(v, direction, path))
+        show(v, path);
+}
+
+static void command(viewer_t *v, int id)
+{
+    char place[FS_PATH_MAX + 8] = "ordner:";
+    if (id == CMD_WALLPAPER) {
+        settings_use_picture(v->path);
+    } else if (id == CMD_FILES) {
+        fs_parent(v->path, place + 7);
+        gui_launch_with("dateien", place);
+    }
 }
 
 void viewer_app(void *arg)
 {
-    char *name = arg;
-    char first[FS_NAME_MAX];
+    char *path = arg;
+    char first[FS_PATH_MAX];
     viewer_t *v = kzalloc(sizeof(*v));
     if (!v) {
-        kfree(name);
+        kfree(path);
         return;
     }
-    if (name && *name)
-        load(v, name);
-    else if (find_neighbor(v, 1, first))        /* ohne Angabe: das erste Bild */
+    if (path && *path)
+        load(v, path);
+    else if (find_any(v, first))        /* ohne Angabe: das erste Bild */
         load(v, first);
-    kfree(name);
+    kfree(path);
 
     /* Das Fenster richtet sich nach dem ersten Bild, lässt aber Platz auf dem Schirm. */
     int screen_w, screen_h, w = MIN_W, h = MIN_H;
@@ -192,7 +224,7 @@ void viewer_app(void *arg)
     v->width = w < MIN_W ? MIN_W : w;
     v->height = (h < MIN_H - BAR_H ? MIN_H - BAR_H : h) + BAR_H;
 
-    v->window = window_create(v->name[0] ? v->name : "Bilder", v->width, v->height);
+    v->window = window_create(v->path[0] ? fs_base_name(v->path) : "Bilder", v->width, v->height);
     if (v->window) {
         window_set_icon(v->window, ICON_PICTURE);
         window_set_resizable(v->window, MIN_W, MIN_H);
@@ -213,6 +245,14 @@ void viewer_app(void *arg)
             step(v, -1);
         } else if (ev.type == EV_SCROLL && ev.y) {
             step(v, ev.y > 0 ? -1 : 1);
+        } else if (ev.type == EV_CONTEXT && v->path[0]) {
+            const menu_item_t items[] = {
+                { "Als Hintergrund verwenden", NULL, CMD_WALLPAPER, !v->image },
+                { "Ordner anzeigen", NULL, CMD_FILES, false },
+            };
+            window_show_menu(v->window, ev.x, ev.y, items, 2);
+        } else if (ev.type == EV_MENU) {
+            command(v, ev.key);
         } else if (ev.type == EV_MOUSE_DOWN && rect_contains(back_rect(v), ev.x, ev.y)) {
             step(v, -1);
         } else if (ev.type == EV_MOUSE_DOWN && rect_contains(next_rect(v), ev.x, ev.y)) {
