@@ -77,6 +77,13 @@ bool fs_resolve(const char *folder, const char *text, char *out);
 const char *fs_child(const file_t *f, const char *folder);
 /* Liegt er irgendwo darin, auch in Unterordnern? */
 bool fs_inside(const char *path, const char *folder);
+/*
+ * Mehrere Pfade in einem Text, hinter jedem ein '\n' - so reisen sie durch die
+ * Zwischenablage und von einem Fenster ins andere. fs_next_path() holt den
+ * nächsten nach out (FS_PATH_MAX Bytes); false: Es kommt keiner mehr.
+ */
+bool fs_next_path(const char **paths, char *out);
+int fs_count_paths(const char *paths);
 
 /* --- Dateien und Ordner ---------------------------------------------------------------- */
 

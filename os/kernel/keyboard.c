@@ -231,6 +231,10 @@ void keyboard_handle_scancode(uint8_t scancode, bool extended, bool released)
         /* Strg+C -> 3, Strg+L -> 12, mit Umschalt der große Buchstabe - auch bei Feststelltaste */
         c = keymap[0][scancode];
         c = shift ? (uint8_t)(c - 32) : c & 0x1F;
+        if (c == '\b') {
+            gui_post_key(KEY_CTRL_H, keyboard_modifiers());
+            return;
+        }
     }
     gui_post_key(c, keyboard_modifiers());
 }

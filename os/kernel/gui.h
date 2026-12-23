@@ -26,6 +26,11 @@ typedef enum {
     EV_SCROLL,                          /* Mausrad: y = Schritte, positiv = nach oben */
     EV_CONTEXT,                         /* rechte Maustaste: x, y wie bei EV_MOUSE_DOWN */
     EV_MENU,                            /* aus window_show_menu() gewählt: key = Nummer */
+    /* Ziehen von Fenster zu Fenster, siehe unten */
+    EV_DRAG,                            /* etwas wird über den Inhalt gezogen: x, y, mods */
+    EV_DRAG_LEAVE,                      /* ... und ist wieder weg */
+    EV_DROP,                            /* ... und wurde hier losgelassen: x, y, mods */
+    EV_DELIVER,                         /* an die Quelle: bringe es selbst ans Ziel */
 } event_type_t;
 
 typedef struct {
@@ -139,6 +144,56 @@ typedef struct {
 } menu_item_t;
 #define MENU_ITEMS_MAX 14
 void window_show_menu(window_t *win, int x, int y, const menu_item_t *items, int count);
+
+/*
+ * Dateien von einem Fenster ins andere ziehen
+ *
+ * Quelle: Bewegt sich der Zeiger mit gedrückter Taste auf etwas, das sich
+ * ziehen lässt, ruft das Fenster window_start_drag() auf und vergisst die
+ * gedrückte Taste. Alles Weitere macht die Oberfläche: Sie zeichnet, was am
+ * Zeiger hängt, und Esc bricht ab.
+ *
+ * Ziel: Ein Fenster, das window_accept_drops() aufgerufen hat, bekommt
+ * EV_DRAG, solange etwas über seinem Inhalt schwebt (auch das eigene), sieht
+ * mit window_drag() nach, was es ist, und antwortet mit window_answer_drag(),
+ * was beim Loslassen an dieser Stelle geschähe. Bei EV_DROP holt es das
+ * Gezogene mit window_take_drop() ab und tut es - oder nichts, wenn es dort
+ * nicht passt. Verlassen des Fensters und Abbruch meldet EV_DRAG_LEAVE.
+ *
+ * Kann nur die Quelle es ans Ziel bringen (DRAG_FOREIGN, oder losgelassen auf
+ * dem Papierkorb des Desktops), bekommt sie EV_DELIVER und holt sich den
+ * Auftrag mit window_take_delivery().
+ */
+typedef enum {
+    DRAG_FILES,                         /* eigene Dateien und Ordner: Pfade */
+    DRAG_TRASH,                         /* aus dem Papierkorb: Namen dort */
+    DRAG_FOREIGN,                       /* von anderswo, etwa einem Server: nur Namen */
+} drag_kind_t;
+
+typedef struct {
+    drag_kind_t kind;
+    int count;                          /* so viele sind es */
+    icon_t icon;
+    int source;                         /* für gui.c: Nummer des Fensters, Zahl der Besitzer */
+    int refs;
+    bool to_trash;                      /* Auftrag an die Quelle: in den Papierkorb ... */
+    char *folder;                       /* ... oder in diesen eigenen Ordner */
+    char paths[];                       /* hinter jedem ein '\n', siehe fs_next_path() */
+} drag_t;
+
+/* false: Dafür reicht der Speicher nicht. */
+bool window_start_drag(window_t *win, drag_kind_t kind, const char *paths, icon_t icon);
+void window_accept_drops(window_t *win);
+/* Was gerade über dem Fenster schwebt, oder NULL; danach drag_release(). */
+drag_t *window_drag(window_t *win);
+/* what: etwa "Verschieben nach: Fotos"; NULL: An dieser Stelle geht nichts. */
+void window_answer_drag(window_t *win, const char *what);
+/* Zu EV_DROP und EV_DELIVER; NULL: schon abgeholt. Danach drag_release(). */
+drag_t *window_take_drop(window_t *win);
+drag_t *window_take_delivery(window_t *win);
+/* Bittet die Quelle, es in diesen Ordner zu bringen; false: Es gibt sie nicht mehr. */
+bool drag_deliver(drag_t *drag, const char *folder);
+void drag_release(drag_t *drag);
 
 /* Meldet einen geänderten Bereich des Inhalts (Koordinaten im Fenster). */
 void window_invalidate(window_t *win, int x, int y, int w, int h);

@@ -1,7 +1,7 @@
 /*
  * Test für das Textfeld (textedit.c) und die Zwischenablage (clipboard.c) auf
  * dem Entwicklungsrechner: Markieren, Kopieren und Einfügen, Rückgängig und
- * Wiederholen, Suchen, Maus. Dazu lange zufällige Folgen von Eingaben, bei
+ * Wiederholen, Suchen, Ersetzen, Maus. Dazu lange zufällige Folgen von Eingaben, bei
  * denen jede Fassung des Texts gemerkt und beim Zurücknehmen verglichen wird.
  */
 #include <stdarg.h>
@@ -390,33 +390,152 @@ static void test_indent(void)
     textedit_free(&t);
 }
 
+static find_t find(textedit_t *t, const char *what, int step)
+{
+    return textedit_find(t, &(pattern_t){ what, strlen(what), false }, step);
+}
+static find_t find_exact(textedit_t *t, const char *what, int step)
+{
+    return textedit_find(t, &(pattern_t){ what, strlen(what), true }, step);
+}
+static bool swap(textedit_t *t, const char *what, const char *with, bool exact)
+{
+    return textedit_replace(t, &(pattern_t){ what, strlen(what), exact }, with, strlen(with));
+}
+static int swap_all(textedit_t *t, const char *what, const char *with, bool exact)
+{
+    return textedit_replace_all(t, &(pattern_t){ what, strlen(what), exact }, with, strlen(with));
+}
+/* "3/7": der dritte von sieben Funden ist markiert */
+static bool counted(const textedit_t *t, const char *what, bool exact, int number, int count)
+{
+    int at;
+    return textedit_count(t, &(pattern_t){ what, strlen(what), exact }, &at) == count && at == number;
+}
+
 static void test_find(void)
 {
     textedit_t t = { 0 };
     start(&t, "Über Äpfel und äpfel, aber auch ÄPFEL");
-    CHECK(textedit_find(&t, "äpfel", 6, 0) == FIND_FOUND && selected(&t, "Äpfel"));
-    CHECK(textedit_find(&t, "äpfel", 6, 0) == FIND_FOUND && selected(&t, "Äpfel"));
-    CHECK(textedit_find(&t, "äpfel", 6, 1) == FIND_FOUND && selected(&t, "äpfel"));
-    CHECK(textedit_find(&t, "äpfel", 6, 1) == FIND_FOUND && selected(&t, "ÄPFEL"));
-    CHECK(textedit_find(&t, "äpfel", 6, 1) == FIND_WRAPPED && selected(&t, "Äpfel"));
-    CHECK(textedit_find(&t, "äpfel", 6, -1) == FIND_WRAPPED && selected(&t, "ÄPFEL"));
-    CHECK(textedit_find(&t, "äpfel", 6, -1) == FIND_FOUND && selected(&t, "äpfel"));
-    CHECK(textedit_find(&t, "ÜBER", 5, 1) == FIND_WRAPPED && selected(&t, "Über"));
-    CHECK(textedit_find(&t, "ÜBER", 5, 1) == FIND_WRAPPED && selected(&t, "Über"));
-    CHECK(textedit_find(&t, "Birne", 5, 1) == FIND_NOTHING && selected(&t, "Über"));
-    CHECK(textedit_find(&t, "", 0, 1) == FIND_NOTHING);
+    CHECK(find(&t, "äpfel", 0) == FIND_FOUND && selected(&t, "Äpfel"));
+    CHECK(find(&t, "äpfel", 0) == FIND_FOUND && selected(&t, "Äpfel"));
+    CHECK(find(&t, "äpfel", 1) == FIND_FOUND && selected(&t, "äpfel"));
+    CHECK(find(&t, "äpfel", 1) == FIND_FOUND && selected(&t, "ÄPFEL"));
+    CHECK(find(&t, "äpfel", 1) == FIND_WRAPPED && selected(&t, "Äpfel"));
+    CHECK(find(&t, "äpfel", -1) == FIND_WRAPPED && selected(&t, "ÄPFEL"));
+    CHECK(find(&t, "äpfel", -1) == FIND_FOUND && selected(&t, "äpfel"));
+    CHECK(find(&t, "ÜBER", 1) == FIND_WRAPPED && selected(&t, "Über"));
+    CHECK(find(&t, "ÜBER", 1) == FIND_WRAPPED && selected(&t, "Über"));
+    CHECK(find(&t, "Birne", 1) == FIND_NOTHING && selected(&t, "Über"));
+    CHECK(find(&t, "", 1) == FIND_NOTHING);
     start(&t, "aaaa");
-    CHECK(textedit_find(&t, "aa", 2, 0) == FIND_FOUND && t.anchor == 0);
-    CHECK(textedit_find(&t, "aa", 2, 1) == FIND_FOUND && t.anchor == 1);
-    CHECK(textedit_find(&t, "aa", 2, 1) == FIND_FOUND && t.anchor == 2);
-    CHECK(textedit_find(&t, "aa", 2, 1) == FIND_WRAPPED && t.anchor == 0);
-    CHECK(textedit_find(&t, "aaaaa", 5, 1) == FIND_NOTHING);
+    CHECK(find(&t, "aa", 0) == FIND_FOUND && t.anchor == 0);
+    CHECK(find(&t, "aa", 1) == FIND_FOUND && t.anchor == 1);
+    CHECK(find(&t, "aa", 1) == FIND_FOUND && t.anchor == 2);
+    CHECK(find(&t, "aa", 1) == FIND_WRAPPED && t.anchor == 0);
+    CHECK(find(&t, "aaaaa", 1) == FIND_NOTHING);
     keys(&t, KEY_END, 0, 1);
-    CHECK(textedit_find(&t, "aaa", 3, 0) == FIND_WRAPPED && t.anchor == 0);
+    CHECK(find(&t, "aaa", 0) == FIND_WRAPPED && t.anchor == 0);
     keys(&t, KEY_END, 0, 1);
-    CHECK(textedit_find(&t, "aaa", 3, -1) == FIND_FOUND && t.anchor == 1);
+    CHECK(find(&t, "aaa", -1) == FIND_FOUND && t.anchor == 1);
     start(&t, "");
-    CHECK(textedit_find(&t, "a", 1, 1) == FIND_NOTHING);
+    CHECK(find(&t, "a", 1) == FIND_NOTHING);
+    textedit_free(&t);
+}
+
+static void test_replace(void)
+{
+    textedit_t t = { 0 };
+    /* Groß- und Kleinschreibung */
+    start(&t, "Haus haus HAUS Über über");
+    CHECK(find_exact(&t, "haus", 0) == FIND_FOUND && t.anchor == 5);
+    CHECK(find_exact(&t, "haus", 1) == FIND_WRAPPED && t.anchor == 5);
+    CHECK(find_exact(&t, "über", 1) == FIND_FOUND && selected(&t, "über"));
+    CHECK(find_exact(&t, "HAus", 1) == FIND_NOTHING);
+    /* Zählen */
+    CHECK(counted(&t, "haus", false, 0, 3) && counted(&t, "haus", true, 0, 1));
+    CHECK(find(&t, "haus", 1) == FIND_WRAPPED && counted(&t, "haus", false, 1, 3));
+    CHECK(find(&t, "haus", 1) == FIND_FOUND && counted(&t, "haus", false, 2, 3));
+    CHECK(counted(&t, "haus", true, 1, 1) && counted(&t, "Haus", true, 0, 1));
+    CHECK(counted(&t, "hau", false, 0, 3) && counted(&t, "", false, 0, 0));
+
+    /* Einzeln: nur, was markiert ist und passt; danach geht es dahinter weiter. */
+    CHECK(!swap(&t, "Haus", "Hof", true) && !swap(&t, "hau", "Hof", false));
+    CHECK(swap(&t, "Haus", "Haushaus", false) && is(&t, "Haus Haushaus HAUS Über über"));
+    CHECK(t.cursor == 13 && t.anchor == 13 && t.modified);
+    CHECK(find(&t, "haus", 1) == FIND_FOUND && t.anchor == 14);
+    CHECK(swap(&t, "haus", "", false) && is(&t, "Haus Haushaus  Über über"));
+    ctrl(&t, 'z');
+    CHECK(is(&t, "Haus Haushaus HAUS Über über") && selected(&t, "HAUS"));
+    ctrl(&t, 'z');
+    CHECK(is(&t, "Haus haus HAUS Über über") && selected(&t, "haus") && !t.modified);
+    ctrl(&t, 'y');
+    CHECK(is(&t, "Haus Haushaus HAUS Über über") && t.cursor == 13);
+
+    /* Alle: ein Schritt, und die Schreibmarke bleibt bei ihrem Text. */
+    start(&t, "eins zwei eins\nzwei eins zwei\neins");
+    keys(&t, KEY_DOWN, 0, 1);
+    keys(&t, KEY_RIGHT, 0, 2);                          /* zw|ei */
+    CHECK(swap_all(&t, "EINS", "x", true) == 0 && !t.modified && !textedit_possible(&t, TEXT_UNDO));
+    CHECK(swap_all(&t, "EINS", "fünf", false) == 4);
+    CHECK(is(&t, "fünf zwei fünf\nzwei fünf zwei\nfünf"));
+    textedit_key(&t, '|', 0);
+    CHECK(is(&t, "fünf zwei fünf\nzw|ei fünf zwei\nfünf"));
+    textedit_key(&t, '\b', 0);
+    ctrl(&t, 'z');
+    ctrl(&t, 'z');
+    CHECK(is(&t, "fünf zwei fünf\nzwei fünf zwei\nfünf"));
+    ctrl(&t, 'z');
+    CHECK(is(&t, "eins zwei eins\nzwei eins zwei\neins") && !t.modified && t.cursor == 17);
+    ctrl(&t, 'y');
+    CHECK(is(&t, "fünf zwei fünf\nzwei fünf zwei\nfünf"));
+    /* Mitten in einer Fundstelle: dahinter; ganz am Ende bleibt am Ende. */
+    start(&t, "abcabc");
+    keys(&t, KEY_RIGHT, 0, 4);
+    CHECK(swap_all(&t, "abc", "-", false) == 2 && is(&t, "--") && t.cursor == 2);
+    start(&t, "abcabcd");
+    keys(&t, KEY_END, 0, 1);
+    CHECK(swap_all(&t, "abc", "", false) == 2 && is(&t, "d") && t.cursor == 1);
+    start(&t, "aaaaa");
+    CHECK(swap_all(&t, "aa", "b", false) == 2 && is(&t, "bba") && t.cursor == 0);
+    start(&t, "aaa");
+    CHECK(swap_all(&t, "a", "aa", false) == 3 && is(&t, "aaaaaa"));
+    CHECK(swap_all(&t, "", "x", false) == 0 && is(&t, "aaaaaa"));
+    CHECK(swap_all(&t, "aaaaaa", "", false) == 1 && is(&t, "") && t.cursor == 0 && t.top == 0);
+    start(&t, "");
+    CHECK(swap_all(&t, "a", "b", false) == 0 && !swap(&t, "", "b", false) && is(&t, ""));
+
+    /* Der Ausschnitt springt nicht zur ersten Fundstelle. */
+    char text[1601];
+    for (int i = 0; i < 200; i++)
+        memcpy(text + i * 8, "Zeile x\n", 9);
+    start(&t, text);
+    textedit_resize(&t, 40, 10);
+    keys(&t, KEY_DOWN, 0, 100);
+    int before = line_number(&t, t.top);
+    CHECK(before > 80 && swap_all(&t, "x", "ist viel länger", false) == 200);
+    CHECK(line_number(&t, t.top) == before && line_number(&t, t.cursor) == 100);
+    CHECK(swap_all(&t, "eile ist viel länger", "", false) == 200);
+    CHECK(line_number(&t, t.top) == before && line_number(&t, t.cursor) == 100);
+    textedit_resize(&t, 40, 20);
+
+    /* Zu viel Text, zu wenig Speicher: Dann bleibt alles, wie es war. */
+    size_t big = TEXTEDIT_MAX / 2;
+    char *full = malloc(big);
+    memset(full, 'a', big);
+    CHECK(textedit_set(&t, full, big));
+    CHECK(swap_all(&t, "a", "bcd", false) == -1 && t.refused && t.len == big && !t.modified);
+    t.refused = false;
+    CHECK(swap_all(&t, "a", "bc", false) == (int)big && t.len == TEXTEDIT_MAX && !t.refused);
+    ctrl(&t, 'z');
+    CHECK(t.len == big && !t.modified && !t.refused);
+    free(full);
+    start(&t, "eins");
+    memory_left = 0;
+    CHECK(swap_all(&t, "eins", "zwei", false) == -1 && t.refused);
+    memory_left = -1;
+    CHECK(is(&t, "eins") && !t.modified);
+    t.refused = false;
     textedit_free(&t);
 }
 
@@ -585,8 +704,12 @@ static void random_key(textedit_t *t)
         textedit_context(t, rand() % 600 - 40, rand() % 300 - 40);
     else if (what < 98)
         textedit_scroll(t, rand() % 9 - 4);
+    else if (what < 99 && rand() % 2)
+        find(t, wanted, rand() % 3 - 1);
+    else if (what < 99 && rand() % 2)
+        swap(t, wanted, words[rand() % 4], rand() % 2);
     else if (what < 99)
-        textedit_find(t, wanted, strlen(wanted), rand() % 3 - 1);
+        swap_all(t, wanted, rand() % 3 ? words[rand() % 4] : "", rand() % 2);
     else
         textedit_resize(t, 8 + rand() % 40, 2 + rand() % 12);
 }
@@ -677,6 +800,7 @@ int main(void)
     test_line();
     test_indent();
     test_find();
+    test_replace();
     test_mouse();
     test_limits();
     test_random();

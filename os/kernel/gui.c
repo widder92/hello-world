@@ -25,6 +25,7 @@
 #define EDGE_OUT      5                 /* so weit außerhalb lässt sich eine Kante greifen */
 #define EDGE_TOP      3                 /* ... und so weit innerhalb der Titelleiste */
 #define EDGE_CORNER   14                /* Länge der Ecken, die in beide Richtungen ziehen */
+#define CARRY_REST_MS 600               /* so lange über der Taskleiste, bis das Fenster kommt */
 #define DRAG_START    4                 /* erst ab so vielen Pixeln wird ein Klick zum Ziehen */
 #define EVENT_QUEUE   64
 #define RAW_QUEUE     256
@@ -91,6 +92,11 @@ struct window {
     event_t events[EVENT_QUEUE];
     unsigned ev_head, ev_tail;
     uint32_t waiter;                    /* Task, der auf Ereignisse wartet */
+
+    bool accepts_drops;
+    drag_t *over;                       /* schwebt gerade über dem Inhalt */
+    drag_t *dropped;                    /* losgelassen und noch nicht abgeholt */
+    drag_t *delivery;                   /* Auftrag an die Quelle, noch nicht abgeholt */
 };
 
 /* Rohdaten der Eingabegeräte, bevor die Fensterverwaltung sie verteilt */
@@ -129,6 +135,21 @@ static window_t *capture_win;           /* Fenster, in dem die Maus gedrückt wu
 static window_t *pointer_win;           /* Fenster, über dessen Inhalt der Zeiger zuletzt stand (und das es wissen will) */
 static window_t *hover_win;             /* Fenster, über dessen Titelknöpfen der Zeiger steht */
 static int hover_caption, pressed_caption;
+
+/* Dateien am Zeiger, unterwegs von einem Fenster zum anderen */
+static drag_t *carried;                 /* NULL: Der Zeiger trägt nichts */
+static drag_t *carry_wanted;            /* hier beginnt gleich ein Ziehen (von einer Anwendung) */
+static window_t *carry_win;             /* schwebt über diesem Fenster, das Dateien annimmt */
+static int carry_icon = -1;             /* ... oder über diesem Symbol des Desktops */
+static int carry_mods;
+static bool carry_asked;                /* das Fenster hat noch nicht geantwortet */
+static char carry_hint[100];            /* was beim Loslassen geschähe; leer: nichts */
+static bool carry_answered;             /* die Antwort des Fensters ist neu */
+static rect_t carry_box;                /* hier steht die Beschriftung im Bild */
+static const void *carry_spot;          /* Knopf der Taskleiste, über dem es verweilt ... */
+static uint64_t carry_since;            /* ... seit wann */
+static window_t *late_win;              /* hier endete zuletzt ein Druck auf die Maustaste ... */
+static int late_x, late_y, late_mods;   /* ... und zwar an dieser Stelle */
 
 static window_t *resize_win;            /* Fenster, dessen Größe gerade gezogen wird */
 static int resize_edges;                /* an diesen Kanten */
@@ -360,6 +381,17 @@ static int edges_at(const window_t *w, int x, int y)
            (y >= f.y + f.h - EDGE_CORNER && (bottom || left || right) ? EDGE_B : 0);
 }
 
+/* Das vorderste Fenster an dieser Stelle; der schmale Streifen zum Greifen der Kanten zählt mit. */
+static window_t *window_at(int x, int y)
+{
+    for (int i = window_count - 1; i >= 0; i--) {
+        window_t *w = zorder[i];
+        if (!w->minimized && (rect_contains(frame_rect(w), x, y) || edges_at(w, x, y)))
+            return w;
+    }
+    return NULL;
+}
+
 /* Das vorderste sichtbare Fenster */
 static window_t *top_window(void)
 {
@@ -560,6 +592,9 @@ void window_unref(window_t *win)
         for (int slot = 0; slot < RETIRED_MAX; slot++)
             surface_free(win->retired[slot]);
         surface_free(win->surface);
+        drag_release(win->over);
+        drag_release(win->dropped);
+        drag_release(win->delivery);
         kfree(win);
     }
 }
@@ -588,25 +623,30 @@ void window_invalidate(window_t *win, int x, int y, int w, int h)
     add_dirty(r);
 }
 
-static void post_event(window_t *w, const event_t *ev)
+/* false: Die Anwendung holt ihre Ereignisse nicht ab, und dieses geht verloren. */
+static bool post_event(window_t *w, const event_t *ev)
 {
     uint64_t flags = irq_save();
     unsigned next = (w->ev_head + 1) % EVENT_QUEUE;
+    bool posted = true;
 
     /* Aufeinanderfolgende Mausbewegungen zu einer zusammenfassen */
     unsigned last = (w->ev_head + EVENT_QUEUE - 1) % EVENT_QUEUE;
-    if (ev->type == EV_MOUSE_MOVE && w->ev_head != w->ev_tail &&
-        w->events[last].type == EV_MOUSE_MOVE) {
+    if ((ev->type == EV_MOUSE_MOVE || ev->type == EV_DRAG) && w->ev_head != w->ev_tail &&
+        w->events[last].type == ev->type) {
         w->events[last] = *ev;
     } else if (next != w->ev_tail) {
         w->events[w->ev_head] = *ev;
         w->ev_head = next;
+    } else {
+        posted = false;
     }
     if (w->waiter) {
         task_wake(w->waiter);
         w->waiter = 0;
     }
     irq_restore(flags);
+    return posted;
 }
 
 bool window_get_event(window_t *win, event_t *ev, uint32_t timeout_ms)
@@ -629,6 +669,138 @@ bool window_get_event(window_t *win, event_t *ev, uint32_t timeout_ms)
         task_block(timeout_ms ? (uint32_t)(deadline - now) : 0);
         irq_restore(flags);
     }
+}
+
+/* --- Ziehen von Fenster zu Fenster: die Seite der Anwendungen ------------------------ */
+
+static drag_t *drag_hold(drag_t *drag)
+{
+    uint64_t flags = irq_save();
+    drag->refs++;
+    irq_restore(flags);
+    return drag;
+}
+
+void drag_release(drag_t *drag)
+{
+    if (!drag)
+        return;
+    uint64_t flags = irq_save();
+    bool last = --drag->refs == 0;
+    irq_restore(flags);
+    if (last) {
+        kfree(drag->folder);
+        kfree(drag);
+    }
+}
+
+/* Legt etwas an diesem Platz ab und gibt frei, was dort war; von drag wird der Besitz übernommen. */
+static void drag_put(drag_t **place, drag_t *drag)
+{
+    uint64_t flags = irq_save();
+    drag_t *old = *place;
+    *place = drag;
+    irq_restore(flags);
+    drag_release(old);
+}
+
+static drag_t *drag_take(drag_t **place)
+{
+    uint64_t flags = irq_save();
+    drag_t *drag = *place;
+    *place = NULL;
+    irq_restore(flags);
+    return drag;
+}
+
+bool window_start_drag(window_t *win, drag_kind_t kind, const char *paths, icon_t icon)
+{
+    size_t size = strlen(paths) + 1;
+    drag_t *drag = kzalloc(sizeof(*drag) + size);
+    if (!drag)
+        return false;
+    memcpy(drag->paths, paths, size);
+    drag->kind = kind;
+    drag->count = fs_count_paths(paths);
+    drag->icon = icon;
+    drag->source = win->id;
+    drag->refs = 1;
+    drag_put(&carry_wanted, drag);
+    wake_gui();
+    return true;
+}
+
+void window_accept_drops(window_t *win)
+{
+    win->accepts_drops = true;
+}
+
+drag_t *window_drag(window_t *win)
+{
+    uint64_t flags = irq_save();
+    drag_t *drag = win->over ? drag_hold(win->over) : NULL;
+    irq_restore(flags);
+    return drag;
+}
+
+void window_answer_drag(window_t *win, const char *what)
+{
+    uint64_t flags = irq_save();
+    if (carry_win == win && (carry_asked || strcmp(carry_hint, what ? what : "") != 0)) {
+        strlcpy(carry_hint, what ? what : "", sizeof(carry_hint));
+        carry_asked = false;
+        carry_answered = true;
+    }
+    irq_restore(flags);
+    wake_gui();
+}
+
+drag_t *window_take_drop(window_t *win)
+{
+    return drag_take(&win->dropped);
+}
+
+drag_t *window_take_delivery(window_t *win)
+{
+    return drag_take(&win->delivery);
+}
+
+/* Ein Fenster kann inzwischen geschlossen sein, seine Nummer gehört aber nie einem anderen. */
+static window_t *window_by_id(int id)
+{
+    window_t *found = NULL;
+    uint64_t flags = irq_save();
+    for (int i = 0; i < window_count; i++) {
+        if (zorder[i]->id == id && !zorder[i]->close_requested)
+            found = zorder[i];
+    }
+    irq_restore(flags);
+    return found;
+}
+
+/* Bittet das Fenster, aus dem es kommt, es ans Ziel zu bringen. */
+static bool deliver(drag_t *drag)
+{
+    const event_t ev = { .type = EV_DELIVER };
+    uint64_t flags = irq_save();
+    window_t *source = window_by_id(drag->source);
+    bool sent = source && !source->delivery && post_event(source, &ev);
+    if (sent)
+        source->delivery = drag_hold(drag);
+    irq_restore(flags);
+    return sent;
+}
+
+bool drag_deliver(drag_t *drag, const char *folder)
+{
+    size_t size = strlen(folder) + 1;
+    char *copy = kmalloc(size);
+    if (!copy)
+        return false;
+    memcpy(copy, folder, size);
+    kfree(drag->folder);
+    drag->folder = copy;
+    return deliver(drag);
 }
 
 /* --- Bedienelemente ---------------------------------------------------------------- */
@@ -1097,6 +1269,14 @@ static void draw_popup(void)
     }
 }
 
+/* Liegt hier etwas, das zur Oberfläche gehört und Fenster verdeckt? */
+static bool shell_at(int x, int y)
+{
+    return rect_contains(taskbar_rect(), x, y) ||
+           (menu_open && rect_contains(menu_rect(), x, y)) ||
+           (popup.open && rect_contains(popup.rect, x, y));
+}
+
 /* --- Desktop -------------------------------------------------------------------------- */
 
 static const struct {
@@ -1113,6 +1293,7 @@ static const struct {
 };
 #define SHORTCUT_COUNT ((int)(sizeof(shortcuts) / sizeof(shortcuts[0])))
 #define SHORTCUT_TRASH 1
+#define SHORTCUT_EDITOR 3
 #define SHORTCUT_H     92
 
 static int desktop_selected = -1;       /* markiertes Symbol, -1: keines */
@@ -1313,6 +1494,65 @@ static void draw_window(const window_t *w, bool active)
     }
 }
 
+/*
+ * Was am Zeiger hängt: oben Symbol und Name, darunter, was beim Loslassen
+ * geschieht. Über dem Fenster, aus dem es kommt, fehlt das Nein - dort
+ * beginnt jedes Ziehen auf einer Stelle, an der nichts geschieht.
+ */
+static void carry_label(char *name, size_t size, const char **hint)
+{
+    char path[FS_PATH_MAX] = "";
+    const char *paths = carried->paths;
+    fs_next_path(&paths, path);
+    if (carried->count == 1)
+        strlcpy(name, fs_base_name(path), size);
+    else
+        ksnprintf(name, size, "%d Einträge", carried->count);
+    window_t *under = window_at(mouse_x, mouse_y);
+    const bool home = under && under->id == carried->source && !shell_at(mouse_x, mouse_y);
+    *hint = carry_hint[0] ? carry_hint : home || carry_asked ? NULL : "Hier geht das nicht";
+}
+
+static rect_t carry_rect(void)
+{
+    char name[FS_NAME_MAX];
+    const char *hint;
+    carry_label(name, sizeof(name), &hint);
+    int w = ui_text_width(name, false) + 42, h = 28;
+    if (hint) {
+        int wide = ui_text_width(hint, false) + 42;
+        w = wide > w ? wide : w;
+        h += 18;
+    }
+    w = w > 340 ? 340 : w;
+    /* Am Rand des Bildschirms rückt die Beschriftung herein. */
+    int x = mouse_x + 14, y = mouse_y + 12;
+    x = x + w + 5 > screen.width ? screen.width - w - 5 : x;
+    y = y + h + 5 > screen.height ? screen.height - h - 5 : y;
+    return rect_make(x, y, w, h);
+}
+
+static void draw_carried(void)
+{
+    char name[FS_NAME_MAX];
+    const char *hint;
+    rect_t r = carry_rect();
+    if (rect_empty(rect_intersect(rect_make(r.x, r.y, r.w + 5, r.h + 5), back.clip)))
+        return;
+    carry_label(name, sizeof(name), &hint);
+    if (carried->count > 1) {           /* ein Blatt dahinter: mehrere */
+        gfx_fill(&back, r.x + 4, r.y + 4, r.w, r.h, RGB(206, 222, 248));
+        gfx_frame(&back, r.x + 4, r.y + 4, r.w, r.h, C_BORDER);
+    }
+    gfx_fill(&back, r.x, r.y, r.w, r.h, RGB(238, 244, 254));
+    gfx_frame(&back, r.x, r.y, r.w, r.h, C_BORDER);
+    icon_draw(&back, r.x + 6, r.y + 4, 20, carried->icon);
+    text_clipped(r.x + 32, r.y + 6, r.w - 38, name, C_TITLE_TEXT, false);
+    if (hint)
+        text_clipped(r.x + 32, r.y + 25, r.w - 38, hint,
+                     carry_hint[0] ? C_ACCENT_BOTTOM : C_TITLE_TEXT_OFF, false);
+}
+
 /* Kopiert einen fertigen Bereich in den Bildspeicher. */
 static void present(rect_t r)
 {
@@ -1374,6 +1614,8 @@ static void compose(rect_t area)
         gfx_frame(&back, o.x + 1, o.y + 1, o.w - 2, o.h - 2, RGB(40, 82, 160));
         gfx_frame(&back, o.x + 2, o.y + 2, o.w - 4, o.h - 4, RGB(255, 255, 255));
     }
+    if (carried)
+        draw_carried();
     draw_cursor();
     present(back.clip);
 }
@@ -1411,10 +1653,16 @@ static void raise_window(window_t *w)
 }
 
 static void send_mouse(window_t *w, event_type_t type);
+static void carry_leave(void);
+static void carry_end(void);
 
 /* Was die Maus mit diesem Fenster gerade tut, ist vorbei. */
 static void forget_window(window_t *w)
 {
+    if (carry_win == w)
+        carry_leave();
+    if (late_win == w)
+        late_win = NULL;
     if (drag_win == w) {
         if (drag_target != PLACE_FREE)
             add_dirty(place_area(drag_target));
@@ -1504,6 +1752,8 @@ static void remove_window(window_t *w)
     irq_restore(flags);
 
     forget_window(w);
+    if (carried && carried->source == w->id)
+        carry_end();                    /* die Quelle gibt es nicht mehr */
     add_dirty(area);
     add_dirty(taskbar_rect());
     window_t *next = focused_window();
@@ -1525,17 +1775,6 @@ static void collect_closed_windows(void)
             remove_window(w);
         }
     }
-}
-
-/* Das vorderste Fenster an dieser Stelle; der schmale Streifen zum Greifen der Kanten zählt mit. */
-static window_t *window_at(int x, int y)
-{
-    for (int i = window_count - 1; i >= 0; i--) {
-        window_t *w = zorder[i];
-        if (!w->minimized && (rect_contains(frame_rect(w), x, y) || edges_at(w, x, y)))
-            return w;
-    }
-    return NULL;
 }
 
 static void send_mouse(window_t *w, event_type_t type)
@@ -1744,14 +1983,6 @@ static cursor_t cursor_for(int edges)
     return edges & (EDGE_L | EDGE_R) ? CURSOR_WIDTH : edges ? CURSOR_HEIGHT : CURSOR_ARROW;
 }
 
-/* Steht der Zeiger auf etwas, das zur Oberfläche gehört und Fenster verdeckt? */
-static bool over_shell(void)
-{
-    return rect_contains(taskbar_rect(), mouse_x, mouse_y) ||
-           (menu_open && rect_contains(menu_rect(), mouse_x, mouse_y)) ||
-           (popup.open && rect_contains(popup.rect, mouse_x, mouse_y));
-}
-
 /* Form des Zeigers und der hervorgehobene Knopf in einer Titelleiste */
 static void update_hover(void)
 {
@@ -1761,7 +1992,7 @@ static void update_hover(void)
 
     if (resize_win) {
         shape = cursor_for(resize_edges);
-    } else if (!drag_win && !capture_win && !over_shell()) {
+    } else if (!drag_win && !capture_win && !carried && !shell_at(mouse_x, mouse_y)) {
         w = window_at(mouse_x, mouse_y);
         int edges = w ? edges_at(w, mouse_x, mouse_y) : 0;
         shape = cursor_for(edges);
@@ -1781,6 +2012,197 @@ static void update_hover(void)
     if (shape != cursor) {
         cursor = shape;
         add_dirty(cursor_rect());
+    }
+}
+
+/* --- Dateien am Zeiger --- */
+
+/* Die Beschriftung hat sich bewegt oder geändert: der alte und der neue Platz */
+static void carry_redraw(void)
+{
+    add_dirty(carry_box);
+    carry_box = rect_make(0, 0, 0, 0);
+    if (carried) {
+        carry_box = carry_rect();
+        carry_box.w += 5;
+        carry_box.h += 5;
+    }
+    add_dirty(carry_box);
+}
+
+/* Was beim Loslassen geschähe; asked: Das weiß erst das Fenster darunter. */
+static void carry_say(const char *hint, bool asked)
+{
+    uint64_t flags = irq_save();
+    strlcpy(carry_hint, hint, sizeof(carry_hint));
+    carry_asked = asked;
+    irq_restore(flags);
+}
+
+static bool send_carried(window_t *w, event_type_t type, int x, int y, int mods)
+{
+    rect_t c = client_rect(w);
+    const event_t ev = { .type = type, .mods = mods, .x = x - c.x, .y = y - c.y };
+    return post_event(w, &ev);
+}
+
+/* Das Fenster darunter verliert es aus den Augen. */
+static void carry_leave(void)
+{
+    window_t *w = carry_win;
+    if (!w)
+        return;
+    uint64_t flags = irq_save();
+    carry_win = NULL;
+    irq_restore(flags);
+    carry_say("", false);
+    drag_put(&w->over, NULL);
+    send_carried(w, EV_DRAG_LEAVE, 0, 0, 0);
+}
+
+static void carry_end(void)
+{
+    carry_leave();
+    if (carry_icon >= 0)
+        desktop_select(-1);
+    carry_icon = -1;
+    carry_spot = NULL;
+    drag_put(&carried, NULL);
+    carry_redraw();
+}
+
+/* Dieses Fenster nimmt Dateien an, und die Stelle liegt auf seinem Inhalt - oder NULL. */
+static window_t *carry_target(int x, int y)
+{
+    window_t *w = shell_at(x, y) ? NULL : window_at(x, y);
+    return w && w->accepts_drops && !w->dropped && !w->close_requested &&
+           rect_contains(client_rect(w), x, y) ? w : NULL;
+}
+
+/* Was geschieht mit dem Gezogenen auf diesem Symbol des Desktops? NULL: nichts */
+static const char *shortcut_hint(int i)
+{
+    char path[FS_PATH_MAX];
+    const char *paths = carried->paths;
+    if (i < 0 || carried->kind != DRAG_FILES || !fs_next_path(&paths, path))
+        return NULL;
+    if (i == SHORTCUT_TRASH)
+        return "In den Papierkorb";
+    if (i == SHORTCUT_EDITOR && carried->count == 1 && !fs_is_folder(path))
+        return "Im Texteditor öffnen";
+    return NULL;
+}
+
+/* Der Zeiger steht hier: Wer ist jetzt zuständig? */
+static void carry_move(int x, int y, int mods)
+{
+    window_t *w = carry_target(x, y);
+    carry_mods = mods;
+    if (w != carry_win) {
+        carry_leave();
+        carry_say("", w != NULL);
+        if (w) {
+            drag_put(&w->over, drag_hold(carried));
+            carry_win = w;
+        }
+    }
+    if (w)
+        send_carried(w, EV_DRAG, x, y, mods);
+
+    int icon = shell_at(x, y) || window_at(x, y) ? -1 : shortcut_at(x, y);
+    const char *hint = shortcut_hint(icon);
+    icon = hint ? icon : -1;
+    if (icon != carry_icon) {
+        desktop_select(icon);
+        carry_icon = icon;
+        if (!w)
+            carry_say(hint ? hint : "", false);
+    }
+    carry_redraw();
+}
+
+static void carry_drop(int x, int y, int mods)
+{
+    carry_move(x, y, mods);
+    window_t *w = carry_win;
+    const int icon = carry_icon;
+    drag_t *drag = drag_hold(carried);
+    if (w) {
+        uint64_t flags = irq_save();
+        carry_win = NULL;               /* EV_DROP statt EV_DRAG_LEAVE */
+        irq_restore(flags);
+        drag_put(&w->over, NULL);
+    }
+    carry_end();
+
+    char path[FS_PATH_MAX];
+    const char *paths = drag->paths;
+    if (w) {
+        /* Fremdes bringt die Quelle: Sie zeigt den Fortschritt und fragt vielleicht nach. */
+        window_t *front = drag->kind == DRAG_FOREIGN ? window_by_id(drag->source) : w;
+        if (front)
+            raise_window(front);
+        w->dropped = drag_hold(drag);
+        if (!send_carried(w, EV_DROP, x, y, mods))
+            drag_put(&w->dropped, NULL);
+    } else if (icon == SHORTCUT_TRASH) {
+        drag->to_trash = true;
+        if (!deliver(drag))
+            sound_play(SOUND_ERROR);
+    } else if (icon == SHORTCUT_EDITOR && fs_next_path(&paths, path)) {
+        gui_launch_with(shortcuts[icon].app, path);
+    }
+    drag_release(drag);
+}
+
+/*
+ * Verweilt es über einem Knopf der Taskleiste, kommt dessen Fenster nach
+ * vorn; über "Desktop anzeigen" gehen alle aus dem Weg.
+ */
+static void carry_rest(void)
+{
+    static const char desktop;
+    const void *spot = rect_contains(peek_rect(), mouse_x, mouse_y) ? (const void *)&desktop
+                       : rect_contains(taskbar_rect(), mouse_x, mouse_y)
+                           ? (const void *)window_button_at(mouse_x, mouse_y) : NULL;
+    if (spot != carry_spot) {
+        carry_spot = spot;
+        carry_since = time_ms();
+    } else if (spot && carry_since && time_ms() - carry_since >= CARRY_REST_MS) {
+        carry_since = 0;
+        if (spot != &desktop)
+            raise_window((window_t *)spot);
+        else if (top_window())
+            show_desktop();
+    }
+}
+
+/* Bei jedem Durchgang: Beginnt ein Ziehen, hat sich unter dem Zeiger etwas geändert? */
+static void update_carry(void)
+{
+    drag_t *wanted = drag_take(&carry_wanted);
+    if (wanted && !carried && capture_win && capture_win->id == wanted->source) {
+        capture_win = NULL;
+        carried = wanted;
+        carry_say("", false);
+        carry_move(mouse_x, mouse_y, keyboard_modifiers());
+    } else if (wanted && !carried && late_win && late_win->id == wanted->source) {
+        /* Die Anwendung kam nicht hinterher: Die Taste ist schon wieder oben. */
+        carried = wanted;
+        carry_say("", false);
+        carry_drop(late_x, late_y, late_mods);
+        late_win = NULL;
+    } else {
+        drag_release(wanted);
+    }
+    if (!carried)
+        return;
+    carry_rest();
+    if (carry_target(mouse_x, mouse_y) != carry_win || keyboard_modifiers() != carry_mods)
+        carry_move(mouse_x, mouse_y, keyboard_modifiers());
+    if (carry_answered) {
+        carry_answered = false;
+        carry_redraw();
     }
 }
 
@@ -1861,6 +2283,7 @@ static void count_click(void)
 
 static void mouse_pressed(void)
 {
+    late_win = NULL;
     count_click();
     if (click_in_menus()) {
         click_time = 0;                 /* gehört zu keinem Doppelklick */
@@ -1913,7 +2336,7 @@ static void mouse_pressed(void)
 
 static void right_pressed(void)
 {
-    if (drag_win || resize_win || capture_win)
+    if (drag_win || resize_win || capture_win || carried)
         return;
     popup_close();
     menu_set_open(false);
@@ -2001,8 +2424,15 @@ static void drag_move(void)
 
 static void mouse_released(void)
 {
-    if (capture_win)
+    if (carried)
+        carry_drop(mouse_x, mouse_y, keyboard_modifiers());
+    if (capture_win) {
         send_mouse(capture_win, EV_MOUSE_UP);
+        late_win = capture_win;
+        late_x = mouse_x;
+        late_y = mouse_y;
+        late_mods = keyboard_modifiers();
+    }
     capture_win = NULL;
 
     if (drag_win) {
@@ -2055,12 +2485,14 @@ static void handle_mouse(int dx, int dy, int buttons)
             drag_resize();
         } else if (drag_win) {
             drag_move();
+        } else if (carried) {
+            carry_move(mouse_x, mouse_y, keyboard_modifiers());
         } else if (capture_win) {
             send_mouse(capture_win, EV_MOUSE_MOVE);
         } else {
             /* der bloße Zeiger: Das oberste Fenster darunter erfährt davon, wenn es das wünscht */
-            window_t *w = over_shell() || menu_open || popup.open ? NULL
-                                                                  : window_at(mouse_x, mouse_y);
+            window_t *w = shell_at(mouse_x, mouse_y) || menu_open || popup.open
+                              ? NULL : window_at(mouse_x, mouse_y);
             if (w && (!w->track_pointer || !rect_contains(client_rect(w), mouse_x, mouse_y)))
                 w = NULL;
             if (pointer_win && pointer_win != w) {
@@ -2153,6 +2585,14 @@ static void super_key(int key)
 
 static void handle_key(int key, int mods)
 {
+    if (carried) {
+        /* Mit etwas am Zeiger geht nur: abbrechen, Fenster wechseln, alle aus dem Weg. */
+        if (key == 27)
+            carry_end();
+        if (!((mods & MOD_ALT) && key == '\t') &&
+            !((mods & MOD_SUPER) && (key == 'd' || key == 'D')))
+            return;
+    }
     if (popup.open) {
         if (key == KEY_DOWN || key == KEY_UP)
             popup_step(key == KEY_DOWN ? 1 : -1);
@@ -2252,7 +2692,7 @@ static bool pop_raw(raw_event_t *out)
 /* Das Mausrad gilt dem Fenster unter dem Zeiger. */
 static void handle_wheel(int steps)
 {
-    window_t *w = over_shell() ? NULL : window_at(mouse_x, mouse_y);
+    window_t *w = shell_at(mouse_x, mouse_y) ? NULL : window_at(mouse_x, mouse_y);
     if (!w || steps == 0 || popup.open || menu_open)
         return;
     event_t ev = { .type = EV_SCROLL, .x = mouse_x, .y = steps, .buttons = mouse_buttons };
@@ -2298,6 +2738,7 @@ static void gui_task(void *arg)
                 handle_wheel(ev.a);
             }
         }
+        update_carry();
         collect_closed_windows();
         free_retired();
         update_clock();
@@ -2317,7 +2758,7 @@ static void gui_task(void *arg)
         /* Schlafen, bis wieder etwas passiert (spätestens für die Uhr) */
         flags = irq_save();
         if (raw_head == raw_tail && dirty_count == 0)
-            task_block(200);
+            task_block(carried ? 50 : 200);
         irq_restore(flags);
     }
 }

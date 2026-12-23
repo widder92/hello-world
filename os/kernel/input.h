@@ -18,6 +18,7 @@ enum {
     KEY_F1,                             /* F1 bis F12 folgen direkt aufeinander */
     KEY_F12 = KEY_F1 + 11,
     KEY_SUPER,                          /* Windows-Taste allein gedrückt: öffnet das Startmenü */
+    KEY_CTRL_H,                         /* Strg+H: wäre als Zeichen 8 dasselbe wie Strg+Rücktaste */
 };
 
 /* Zustand der Umschalttasten, wird mit jedem Tastendruck mitgeliefert. */

@@ -25,6 +25,13 @@ typedef struct {
 int list_folder(const char *folder, bool trash, sort_t sort, bool descending,
                 listed_t *out, int max);
 
+/*
+ * Pfade (hinter jedem ein '\n') als Text für eine Eingabezeile: vom obersten
+ * Ordner aus, getrennt durch Leerzeichen; in Anführungszeichen, wo es nötig
+ * ist - mit quotes überall. Was nicht mehr ganz nach out passt, bleibt weg.
+ */
+void paths_as_text(const char *paths, bool quotes, char *out, size_t size);
+
 /* "17 B", "4,2 KB", "3,1 MB" */
 void format_file_size(size_t size, char *out, size_t n);
 /* Die Angabe für die Spalte "Größe": bei Ordnern "leer" oder "12 Einträge" */

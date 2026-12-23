@@ -13,6 +13,7 @@
 #include "cpu.h"
 #include "gui.h"
 #include "input.h"
+#include "listing.h"
 #include "memory.h"
 #include "sound.h"
 #include "string.h"
@@ -337,6 +338,27 @@ static void key_pressed(app_t *app, int key, int mods)
     app->dirty = true;
 }
 
+/*
+ * Etwas wird über das Fenster gezogen (EV_DRAG) oder darauf losgelassen
+ * (EV_DROP): Die Pfade kommen in die Eingabe, damit sich danach fragen lässt.
+ */
+static void drag_files(app_t *app, event_type_t type)
+{
+    char text[INPUT_MAX];
+    drag_t *d = type == EV_DRAG ? window_drag(app->window) : window_take_drop(app->window);
+    const bool good = d && d->kind == DRAG_FILES && !app->busy && !app->confirm_pending;
+    if (type == EV_DRAG) {
+        window_answer_drag(app->window, !good ? NULL : d->count == 1 ? "Pfad einfügen"
+                                                                     : "Pfade einfügen");
+    } else if (good) {
+        /* (Mit Anführungszeichen: Ein '/' am Anfang der Eingabe wäre ein Befehl.) */
+        paths_as_text(d->paths, true, text, sizeof(text) - app->input_len);
+        for (const char *p = text; *p; )
+            key_pressed(app, (int)utf8_next(&p), 0);
+    }
+    drag_release(d);
+}
+
 void claude_app(void *arg)
 {
     (void)arg;
@@ -348,6 +370,7 @@ void claude_app(void *arg)
     app->window = window_create("Claude", WIDTH, HEIGHT);
     if (app->window) {
         window_set_icon(app->window, ICON_CLAUDE);
+        window_accept_drops(app->window);
         window_set_resizable(app->window, 420, 260);
     }
     app->chat = claude_chat_new();
@@ -400,6 +423,8 @@ void claude_app(void *arg)
                   app->busy || app->confirm_pending || !clipboard_has_text() },
             };
             window_show_menu(app->window, ev.x, ev.y, items, 2);
+        } else if (ev.type == EV_DRAG || ev.type == EV_DROP) {
+            drag_files(app, ev.type);
         } else if (ev.type == EV_MENU && ev.key == CMD_COPY) {
             copy_answer(app);
         } else if (ev.type == EV_MENU && ev.key == CMD_PASTE) {

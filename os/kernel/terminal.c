@@ -4,7 +4,8 @@
  *
  * Mit der Maus lässt sich etwas markieren und mit Strg+C kopieren. Eingefügt
  * wird mit Strg+V, als wäre es getippt - Zeilenwechsel werden dabei zu
- * Leerzeichen, damit kein kopierter Text von selbst Befehle ausführt.
+ * Leerzeichen, damit kein kopierter Text von selbst Befehle ausführt. Dateien,
+ * die auf das Fenster gezogen werden, erscheinen als Pfade in der Eingabe.
  */
 #include "apps.h"
 #include "clipboard.h"
@@ -12,6 +13,7 @@
 #include "cpu.h"
 #include "gui.h"
 #include "input.h"
+#include "listing.h"
 #include "memory.h"
 #include "shell.h"
 #include "string.h"
@@ -309,6 +311,23 @@ static void paste(terminal_t *t)
         t->paste_at = t->paste;
 }
 
+/* Etwas wird über das Fenster gezogen (EV_DRAG) oder darauf losgelassen (EV_DROP). */
+static void drag_files(terminal_t *t, event_type_t type)
+{
+    drag_t *d = type == EV_DRAG ? window_drag(t->window) : window_take_drop(t->window);
+    if (!d)
+        return;
+    const bool files = d->kind == DRAG_FILES;
+    if (type == EV_DRAG) {
+        window_answer_drag(t->window, !files ? NULL : d->count == 1 ? "Pfad einfügen"
+                                                                    : "Pfade einfügen");
+    } else if (files) {
+        paths_as_text(d->paths, false, t->paste, sizeof(t->paste));
+        t->paste_at = t->paste;
+    }
+    drag_release(d);
+}
+
 /* Die Lücke zwischen zwei Zellen, die dem Zeiger am nächsten ist */
 static int cell_at(const terminal_t *t, int x, int y)
 {
@@ -381,6 +400,8 @@ static int term_getchar(console_t *self)
             t->closed = true;
         } else if (ev.type == EV_RESIZE) {
             resize(t, ev.x, ev.y);
+        } else if (ev.type == EV_DRAG || ev.type == EV_DROP) {
+            drag_files(t, ev.type);
         } else if (ev.type == EV_CONTEXT) {
             const menu_item_t items[] = {
                 { "Kopieren", "Strg+C", CMD_COPY, !marked },
@@ -433,6 +454,7 @@ void terminal_app(void *arg)
         return;
     }
     window_set_icon(t->window, ICON_TERMINAL);
+    window_accept_drops(t->window);
     window_set_resizable(t->window, COLS_MIN * FONT_W + 2 * PADDING,
                          ROWS_MIN * FONT_H + 2 * PADDING);
     /*

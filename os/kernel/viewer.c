@@ -1,7 +1,8 @@
 /*
  * Bildanzeige: zeigt eine der eigenen Dateien (PNG, JPEG, GIF), in das
  * Fenster eingepasst; mit den Pfeiltasten geht es durch alle Bilder, die im
- * selben Ordner liegen.
+ * selben Ordner liegen. Auch ein Bild, das auf das Fenster gezogen wird,
+ * erscheint darin.
  */
 #include "apps.h"
 #include "console.h"
@@ -201,6 +202,21 @@ static void command(viewer_t *v, int id)
     }
 }
 
+/* Etwas wird über das Fenster gezogen (EV_DRAG) oder darauf losgelassen (EV_DROP). */
+static void drag_files(viewer_t *v, event_type_t type)
+{
+    char path[FS_PATH_MAX];
+    drag_t *d = type == EV_DRAG ? window_drag(v->window) : window_take_drop(v->window);
+    const char *paths = d ? d->paths : "";
+    const bool good = d && d->kind == DRAG_FILES && d->count == 1 && fs_next_path(&paths, path) &&
+                      !fs_is_folder(path) && file_is_picture(path);
+    if (type == EV_DRAG)
+        window_answer_drag(v->window, good ? "Hier anzeigen" : NULL);
+    else if (good)
+        show(v, path);
+    drag_release(d);
+}
+
 void viewer_app(void *arg)
 {
     char *path = arg;
@@ -228,6 +244,7 @@ void viewer_app(void *arg)
     if (v->window) {
         window_set_icon(v->window, ICON_PICTURE);
         window_set_resizable(v->window, MIN_W, MIN_H);
+        window_accept_drops(v->window);
         draw(v);
     }
     while (v->window) {
@@ -253,6 +270,8 @@ void viewer_app(void *arg)
             window_show_menu(v->window, ev.x, ev.y, items, 2);
         } else if (ev.type == EV_MENU) {
             command(v, ev.key);
+        } else if (ev.type == EV_DRAG || ev.type == EV_DROP) {
+            drag_files(v, ev.type);
         } else if (ev.type == EV_MOUSE_DOWN && rect_contains(back_rect(v), ev.x, ev.y)) {
             step(v, -1);
         } else if (ev.type == EV_MOUSE_DOWN && rect_contains(next_rect(v), ev.x, ev.y)) {

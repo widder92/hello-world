@@ -1,9 +1,14 @@
+HelloOS 0.31
+- Texteditor: Suchen und Ersetzen mit Strg+H, einzeln oder alles auf einmal - Strg+Z nimmt auch das zurück. Die Leiste unter dem Text zählt die Fundstellen; der Knopf "Aa" beachtet Groß- und Kleinschreibung.
+- Dateien von Fenster zu Fenster ziehen: in einen anderen Ordner (mit Strg als Kopie), in den Papierkorb, in Editor, Bildanzeige, Terminal oder Claude. Am Zeiger steht, was beim Loslassen geschieht; Esc bricht ab.
+- Dateiübertragung: Hochladen durch Ziehen, auch mehrere Dateien auf einmal; ebenso holst du eine Datei vom Server.
+- Noch nicht möglich: Text auf Webseiten markieren, ganze Ordner mit einem Server austauschen. Windows-Programme laufen nicht.
+
 HelloOS 0.30
 - Texteditor: Markieren mit der Maus oder mit Umschalt und Pfeiltasten, Ausschneiden, Kopieren und Einfügen (Strg+X, Strg+C, Strg+V), Rückgängig und Wiederholen (Strg+Z, Strg+Y), Suchen (Strg+F, weiter mit F3). Tab rückt markierte Zeilen ein, Umschalt+Tab wieder aus; die rechte Maustaste öffnet ein Menü.
 - Die Zwischenablage gilt überall: Text wandert zwischen Editor, Browser (Adresszeile und Formulare), Terminal, Claude und Dateiübertragung. Im Terminal markierst du mit der Maus.
 - "Dateien": mehreres auf einmal markieren - mit Strg oder Umschalt beim Klicken, mit Strg+A oder indem du neben den Namen einen Rahmen ziehst - und zusammen verschieben, kopieren, löschen oder zurückholen. Ziehen mit Strg kopiert.
 - Geändert: Das Mausrad rollt im Editor den Text; die Schreibmarke bleibt, wo sie ist.
-- Noch nicht möglich: Suchen und Ersetzen, Text auf Webseiten markieren, Dateien in ein anderes Fenster ziehen, ganze Ordner mit einem Server austauschen. Windows-Programme laufen nicht.
 
 HelloOS 0.29
 - Ordner: In "Dateien" legst du Ordner an, auch ineinander. Dateien und Ordner verschiebst du durch Ziehen mit der Maus oder mit Strg+X und Strg+V; der Pfad oben und die Ordner links führen zurück. Auch Texteditor, Bildanzeige und Dateiübertragung kennen Ordner.

@@ -6,7 +6,7 @@ bedient (Symbole, Startmenü, Dateimanager mit Ordnern, Papierkorb,
 Einstellungen),
 Netzwerk, einem eigenen Browser (mit eigener JavaScript-Maschine), Texteditor,
 verschlüsselter Dateiübertragung (SFTP), signierten Updates und eingebautem
-Claude. Kein Linux, kein GRUB, keine fremde Bibliothek: rund 77 000 Zeilen C
+Claude. Kein Linux, kein GRUB, keine fremde Bibliothek: rund 79 000 Zeilen C
 und etwas Assembler.
 
 ![Der Desktop mit eigenem Hintergrundbild, dem Programm „Dateien" und der Bildanzeige](docs/screenshot.png)
@@ -22,8 +22,9 @@ und etwas Assembler.
   Ziehen an allen Kanten und zum Andocken am Bildschirmrand; geglättete
   Schrift – gezeichnet direkt in den Bildspeicher der Grafikkarte
 - **Dateien verwalten**: ein Dateimanager mit Ordnern zum Öffnen, Anlegen,
-  Umbenennen, Kopieren, Verschieben (auch durch Ziehen mit der Maus) und
-  Löschen – einzeln oder vieles auf einmal –, mit Papierkorb
+  Umbenennen, Kopieren, Verschieben und Löschen – einzeln oder vieles auf
+  einmal –, mit Papierkorb; Ziehen mit der Maus geht auch von Fenster zu
+  Fenster: in einen anderen Ordner, in den Editor, auf einen Server
 - **Eine Zwischenablage für alles**: Ausschneiden, Kopieren und Einfügen mit
   den gewohnten Tasten, für Dateien und für Text – im Editor, im Browser, im
   Terminal, im Gespräch mit Claude
@@ -280,6 +281,7 @@ Fassungen und zeigen noch deren Fensterrahmen.)
 | Fenster minimieren / zurückholen | Strich in der Titelleiste oder Klick auf den Knopf des aktiven Fensters in der Taskleiste / Knopf in der Taskleiste | Windows+Pfeil runter |
 | Fenster maximieren / zurück | Knopf mit dem Rechteck, Doppelklick auf die Titelleiste oder das Fenster an den oberen Rand ziehen | Alt+F10, Windows+Pfeil hoch / runter |
 | Fenster auf die halbe Fläche | an den linken oder rechten Rand ziehen (eine Vorschau zeigt den Platz) | Windows+Pfeil links / rechts |
+| Dateien in ein anderes Fenster | hinüberziehen, siehe [unten](#dateien-von-fenster-zu-fenster-ziehen) | Strg+C, dort Strg+V |
 | Alle Fenster weg, Desktop zeigen | schmaler Streifen ganz rechts in der Taskleiste; noch ein Klick holt sie zurück | Windows+D |
 | Fenster schließen | ✕ in der Titelleiste | Alt+F4 |
 | Menü zu einer Sache | Rechtsklick auf Desktop, Titelleiste, Knopf in der Taskleiste oder Datei | – |
@@ -363,6 +365,28 @@ hineinkam – und ist nach dem Ausschalten leer.
 
 Strg+V fügt in einzeiligen Feldern am Ende an, beim Umbenennen an der
 Schreibmarke.
+
+### Dateien von Fenster zu Fenster ziehen
+
+![Zwei Fenster nebeneinander: Zwei Dateien sind auf dem Weg in einen anderen Ordner](docs/screenshot-ziehen.png)
+
+Was du in „Dateien" anfasst, lässt sich in jedes Fenster ziehen, das etwas
+damit anfangen kann. Am Zeiger steht, was beim Loslassen geschieht; passt es
+nicht, steht dort „Hier geht das nicht".
+
+| Losgelassen auf | Was geschieht |
+| --- | --- |
+| einem anderen Fenster „Dateien" | verschiebt in den Ordner, der dort offen ist, oder in den Ordner unter dem Zeiger; mit Strg wird kopiert |
+| dem Papierkorb – links in „Dateien", als Fenster oder auf dem Desktop | kommt in den Papierkorb; umgekehrt holst du etwas zurück, indem du es aus dem Papierkorb in einen Ordner ziehst |
+| dem Texteditor oder seinem Symbol auf dem Desktop | öffnet die Datei; gibt es im Fenster ungesicherte Änderungen, in einem neuen |
+| der Bildanzeige | zeigt das Bild |
+| Terminal, Claude | fügt die Pfade in die Eingabe ein |
+| der rechten Seite der [Dateiübertragung](#dateiübertragung-sftp) | lädt die Dateien hoch, eine nach der anderen |
+
+Aus der Dateiübertragung lässt sich ebenso eine Datei vom Server in ein Fenster
+„Dateien" ziehen. Liegt das Ziel verdeckt, halte einen Moment über seinem Knopf
+in der Taskleiste – dann kommt das Fenster nach vorn; über dem Streifen ganz
+rechts gehen alle aus dem Weg. Esc bricht ab.
 
 ## Einstellungen
 
@@ -877,8 +901,9 @@ oder nimmt sie heraus, Esc hebt alles auf. Geht etwas mit einer Datei nicht,
 macht HelloOS mit den übrigen weiter und sagt am Ende, woran es lag; was sich
 nicht verschieben ließ, bleibt ausgeschnitten.
 
-Dateien in ein anderes Fenster ziehen geht noch nicht – dafür gibt es Strg+X
-und Strg+V.
+**In ein anderes Fenster** ziehen geht auch – in einen anderen Ordner, in den
+Editor oder auf einen Server, siehe
+[Dateien von Fenster zu Fenster ziehen](#dateien-von-fenster-zu-fenster-ziehen).
 
 ### Wo die Dateien liegen
 
@@ -933,6 +958,11 @@ unter „SSH-Zugang" oder „SFTP".
   einen Ordner oder die Datei im Editor. Hochladen, Löschen und neue Ordner
   gehen über die Knöpfe. Bevor etwas überschrieben oder gelöscht wird, fragt
   HelloOS nach; eigene Dateien kommen in den Papierkorb.
+- **Ziehen:** von links nach rechts lädt hoch, von rechts nach links holt –
+  auch gleich in einen Ordner, der links zu sehen ist. Aus einem Fenster
+  „Dateien" ziehst du mehrere Dateien auf einmal herüber; sie gehen
+  nacheinander auf die Reise. Ein „Abbrechen" bei einer Rückfrage oder ein
+  Fehler beendet den Rest, und unten steht, wie viele angekommen sind.
 - **Passwort:** Es wird nur für die Anmeldung benutzt und nirgends
   gespeichert. Server, Port und Benutzer der letzten Verbindung merkt sich
   HelloOS (Ordner `HELLOOS` auf dem Stick).
@@ -949,13 +979,13 @@ Was **nicht** geht:
 - **kein FTP und kein FTPS** – nur SFTP. Bietet dein Hoster ausschließlich FTP
   an, kann HelloOS dort nichts übertragen.
 - **Anmeldung nur mit Passwort**, nicht mit Schlüsseldatei.
-- Nur einzelne Dateien, keine ganzen Ordner auf einmal; Dateien bis 32 MB.
+- Nur Dateien, keine ganzen Ordner; je Datei bis 32 MB.
 - Sehr alte Server, die nur veraltete Verfahren anbieten, werden mit einer
   Meldung abgelehnt, die die angebotenen Verfahren nennt.
 
 ### Texteditor
 
-![Der Texteditor mit markierten Zeilen und dem Menü der rechten Maustaste](docs/screenshot-editor.png)
+![Der Texteditor beim Suchen und Ersetzen](docs/screenshot-editor.png)
 
 Symbol „Texteditor", F6 oder `edit <datei>` im Terminal. Ohne Dateinamen erscheint
 eine Liste zum Anklicken, durch deren Ordner du blättern kannst; ein neuer Name
@@ -968,7 +998,9 @@ legt eine neue Datei an.
 | Strg+Z / Strg+Y | rückgängig / wiederholen (auch Strg+Umschalt+Z) |
 | Strg+X, Strg+C, Strg+V | ausschneiden, kopieren, einfügen |
 | Strg+A | alles markieren |
-| Strg+F | suchen, ohne Rücksicht auf Groß- und Kleinschreibung; Enter oder F3 weiter, mit Umschalt zurück |
+| Strg+F | suchen; Enter oder F3 weiter, mit Umschalt zurück, Esc schließt die Leiste |
+| Strg+H | suchen und ersetzen; Tab wechselt das Feld, Enter im unteren ersetzt und geht weiter, Strg+Enter ersetzt alle |
+| Strg+G | bei offener Leiste: Groß- und Kleinschreibung beachten oder nicht (Knopf „Aa") |
 | Pfeile, Pos1, Ende, Bild auf/ab | bewegen; mit Strg wortweise bzw. zum Anfang / Ende der Datei; mit Umschalt markieren |
 | Rücktaste, Entf | löschen; mit Strg ein ganzes Wort |
 | Tab | bis zur nächsten Vierer-Spalte einrücken; sind mehrere Zeilen markiert, alle – mit Umschalt wieder zurück |
@@ -981,10 +1013,18 @@ die ganze Zeile, ein Klick mit Umschalt alles bis dorthin. Ein Rechtsklick
 Änderung seit dem Öffnen, auch über das Speichern hinweg; erst wenn der Verlauf
 16 MB übersteigt, fallen die ältesten Schritte weg.
 
+**Suchen und Ersetzen:** Die Leiste unter dem Text sucht schon beim Tippen und
+zählt mit („3 von 7"); kommt der Text nicht vor, wird er rot. Ist etwas
+markiert, steht es gleich im Suchfeld. „Ersetzen" ändert die markierte
+Fundstelle und zeigt die nächste, „Alle" ändert alle auf einmal – ein einziges
+Strg+Z nimmt das zurück. Ein leeres unteres Feld löscht, was gefunden wird.
+Gesucht wird innerhalb einer Zeile und Zeichen für Zeichen; Platzhalter gibt es
+nicht.
+
 Neue Zeilen übernehmen die Einrückung der vorigen, lange Zeilen werden nicht
 umbrochen (der Ausschnitt wandert mit), Windows-Zeilenenden bleiben erhalten.
-Es fehlen: Suchen und Ersetzen sowie farbige Hervorhebung. Darstellen kann die
-Schrift nur lateinische Zeichen.
+Eine farbige Hervorhebung fehlt. Darstellen kann die Schrift nur lateinische
+Zeichen.
 
 ### Wofür das taugt – und wofür nicht
 
@@ -1275,11 +1315,11 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `kernel/update.c` | Selbstaktualisierung |
 | `kernel/gfx.c`, `kernel/font_data.c` | Zeichenfunktionen, Rasterschrift (Terminal, Editor, Eingabefelder) |
 | `kernel/truetype.c`, `kernel/font.c`, `fonts/` | TrueType-Renderer, Schriftverwaltung mit Zwischenspeicher, die eingebauten Schriftdateien (DejaVu Sans, Lizenz liegt bei) |
-| `kernel/gui.c` | Compositor, Fensterverwaltung, Desktop, Taskleiste, Startmenü, Kontextmenüs |
+| `kernel/gui.c` | Compositor, Fensterverwaltung, Desktop, Taskleiste, Startmenü, Kontextmenüs, Ziehen von Fenster zu Fenster |
 | `kernel/icons.c` | die Symbole, aus Formen in jeder Größe gezeichnet |
 | `kernel/explorer.c`, `kernel/viewer.c`, `kernel/filetype.c` | Dateimanager, Bildanzeige; welche Datei mit welchem Programm aufgeht |
 | `kernel/terminal.c`, `kernel/shell.c` | Terminalfenster und Kommandozeile |
-| `kernel/editor.c`, `kernel/textedit.c`, `kernel/transfer.c` | Texteditor und sein Textfeld (Markieren, Verlauf, Suchen), Fenster zur Dateiübertragung |
+| `kernel/editor.c`, `kernel/textedit.c`, `kernel/transfer.c` | Texteditor und sein Textfeld (Markieren, Verlauf, Suchen und Ersetzen), Fenster zur Dateiübertragung |
 | `kernel/clipboard.c` | die gemeinsame Zwischenablage für Text und Dateien |
 | `kernel/sound.c` | Ton: Treiber für Intel HD Audio, Mischer, errechnete Systemklänge |
 | `kernel/sysmon.c`, `kernel/paint.c`, `kernel/about.c` | Systemmonitor, Malprogramm, Dialoge |
@@ -1293,7 +1333,7 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `tests/web_test.c` | Web-Adressen und Seitenaufbau prüfen (Text, Tabellen, Kästen neben dem Text, Spalten und Raster, HTML5), auch mit beschädigten Seiten |
 | `tests/fs_test.c` | eigene Dateien prüfen, bis hinunter zum FAT32-Dateisystem: Ordner, Pfade, umbenennen, verschieben, kopieren, Papierkorb, voller oder widerspenstiger Datenträger, Abbruch mittendrin; dazu zufällige Folgen von Aktionen |
 | `tests/settings_test.c` | Einstellungen prüfen: sichern und laden, von Hand veränderte oder beschädigte Dateien, Hintergrundbild; Uhrzeit und Sommerzeit bis 2099 gegen die C-Bibliothek |
-| `tests/textedit_test.c` | Textfeld und Zwischenablage prüfen: Markieren, Einfügen, Suchen, Maus; zufällige Eingaben, bei denen Rückgängig jede frühere Fassung wiederbringen muss, auch bei knappem Speicher |
+| `tests/textedit_test.c` | Textfeld und Zwischenablage prüfen: Markieren, Einfügen, Suchen, Ersetzen, Maus; zufällige Eingaben, bei denen Rückgängig jede frühere Fassung wiederbringen muss, auch bei knappem Speicher |
 | `tests/block_test.c` | Schreibsperre für interne Platten prüfen |
 | `tests/heap_test.c` | Kernel-Heap prüfen: zufälliges Anfordern und Freigeben, Verkettungen, voller Speicher |
 | `tests/js_test.c`, `tests/js/*.js`, `tests/js_oracle.js` | JavaScript-Maschine prüfen (auch mit ständiger Speicherbereinigung und mit verstümmelten Skripten); die Erwartungen prüft Node.js gegen, wenn es installiert ist |
@@ -1317,11 +1357,11 @@ gehalten. Naheliegende nächste Schritte:
 
 - Claudes Antworten Wort für Wort anzeigen (Streaming), Gespräche speichern
 - in der Dateiübertragung: ganze Ordner übertragen, Anmeldung mit Schlüsseldatei
-- im Editor: Suchen und Ersetzen, farbige Hervorhebung; im Browser Text auf der Seite markieren
+- im Editor: farbige Hervorhebung; im Browser Text auf der Seite markieren
 - weitere Netzwerkkarten (Realtek), WLAN
 - User-Modus (Ring 3) mit Systemaufrufen und getrennten Adressräumen
 - Programme aus Dateien laden (ELF), mehrere Prozessorkerne
-- in „Dateien": Dateien in andere Fenster ziehen, suchen, Rückgängig
+- in „Dateien": suchen, Rückgängig
 - Symbole auf dem Desktop verschieben, eigene Dateien dort ablegen
 - im Browser: Rollbereiche in der Seite (`overflow: auto`), Schatten, Durchsichtigkeit ganzer Elemente, Bewegung; WebP- und SVG-Bilder; Tabs
 - JavaScript: Zeichenflächen (Canvas); Ziehen mit der Maus; eine Schutzwand zwischen Skripten und System (dafür braucht es den User-Modus)

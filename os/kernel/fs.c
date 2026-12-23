@@ -120,6 +120,29 @@ bool fs_inside(const char *path, const char *folder)
     return n == 0 || (strlen(path) > n && path[n] == '/' && memcmp(path, folder, n) == 0);
 }
 
+bool fs_next_path(const char **paths, char *out)
+{
+    size_t n = 0;
+    const char *p = *paths;
+    if (!*p)
+        return false;
+    for (; *p && *p != '\n'; p++) {
+        if (n + 1 < FS_PATH_MAX)
+            out[n++] = *p;
+    }
+    out[n] = '\0';
+    *paths = *p ? p + 1 : p;
+    return true;
+}
+
+int fs_count_paths(const char *paths)
+{
+    int n = 0;
+    for (; *paths; paths++)
+        n += *paths == '\n';
+    return n;
+}
+
 const char *fs_child(const file_t *f, const char *folder)
 {
     if (!fs_inside(f->path, folder))

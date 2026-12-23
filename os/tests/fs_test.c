@@ -515,6 +515,16 @@ static void test_paths(void)
     CHECK(fs_join(out, "a", out) && strcmp(out, "Urlaub/a") == 0);
     fs_parent(out, out);
     CHECK(strcmp(out, "Urlaub") == 0 && strcmp(fs_base_name("a/b/c"), "c") == 0);
+
+    /* Eine Liste von Pfaden, wie sie in der Zwischenablage liegt oder gezogen wird */
+    const char *paths = "a.txt\nUrlaub/a b.txt\nx";
+    CHECK(fs_count_paths("") == 0 && fs_count_paths("a\n") == 1 && fs_count_paths("a\nb/c\n") == 2);
+    CHECK(fs_next_path(&paths, out) && strcmp(out, "a.txt") == 0);
+    CHECK(fs_next_path(&paths, out) && strcmp(out, "Urlaub/a b.txt") == 0);
+    CHECK(fs_next_path(&paths, out) && strcmp(out, "x") == 0 && !fs_next_path(&paths, out));
+    paths = longest;                    /* zu lang: abgeschnitten, nichts daneben geschrieben */
+    longest[FS_PATH_MAX - 1] = 'x';
+    CHECK(fs_next_path(&paths, out) && strlen(out) == FS_PATH_MAX - 1 && !fs_next_path(&paths, out));
 }
 
 /* --- Papierkorb ---------------------------------------------------------------------------------- */

@@ -3,7 +3,7 @@
  *
  * Alles, was mit dem Text selbst geschieht - Tippen, Markieren, Rückgängig -,
  * macht das Textfeld (textedit.h). Hier geht es um die Datei, das Öffnen, die
- * Statuszeile und das Suchfeld darin.
+ * Statuszeile und die Leiste zum Suchen und Ersetzen darüber.
  */
 #include "apps.h"
 #include "console.h"
@@ -20,6 +20,8 @@
 #define COLS         90
 #define ROWS         27
 #define STATUS_H     26
+#define PANEL_ROW    32                 /* eine Zeile der Leiste zum Suchen und Ersetzen */
+#define LABEL_W      84
 #define C_BACKGROUND RGB(252, 252, 250)
 #define C_TEXT       RGB(34, 38, 48)
 #define C_STATUS     RGB(44, 52, 70)
@@ -28,18 +30,28 @@
 #define C_LINK       RGB(48, 104, 196)
 #define C_MUTED      RGB(120, 124, 134)
 #define C_SELECTED   RGB(210, 226, 250)
-#define C_MARKED     RGB(74, 106, 160)
+#define C_PANEL      RGB(58, 68, 90)
+#define C_FOCUS      RGB(90, 150, 240)
+#define C_MISSING    RGB(190, 40, 40)   /* was gesucht wird, kommt nicht vor */
 
 typedef enum {
     MODE_EDIT,
-    MODE_FIND,                          /* wie MODE_EDIT; die Statuszeile ist ein Suchfeld */
     MODE_OPEN,                          /* Dateiname wird abgefragt */
     MODE_UNSAVED,                       /* Schließen trotz ungesicherter Änderungen? */
 } edit_mode_t;
 
+/* Die Leiste unter dem Text, und wer die Tasten bekommt */
+typedef enum { PANEL_NONE, PANEL_FIND, PANEL_REPLACE } panel_t;
+typedef enum { FOCUS_TEXT, FOCUS_FIND, FOCUS_WITH } focus_t;
+
+typedef struct {
+    char text[100];
+    size_t len;
+} field_t;
+
 typedef struct {
     window_t *window;
-    int width, text_height;             /* Fläche des Textfelds in Pixeln */
+    int width, height;
     char path[FS_PATH_MAX];
     textedit_t edit;
     bool crlf;                          /* Datei hatte Windows-Zeilenenden */
@@ -52,9 +64,12 @@ typedef struct {
     char input[FS_PATH_MAX];
     size_t input_len;
 
-    char find[100];                     /* der gesuchte Text; bleibt für F3 stehen */
-    size_t find_len;
-    bool find_fresh;                    /* Tippen ersetzt ihn, statt ihn zu verlängern */
+    panel_t panel;
+    focus_t focus;
+    field_t find;                       /* der gesuchte Text; bleibt für F3 stehen */
+    field_t with;                       /* wodurch er ersetzt wird */
+    bool fresh;                         /* Tippen ersetzt den Inhalt des Felds, statt ihn zu verlängern */
+    bool exact;                         /* Groß- und Kleinschreibung beachten */
 
     bool dragging;                      /* mit der Maus wird markiert ... */
     int drag_x, drag_y;                 /* ... und hier steht der Zeiger */
@@ -64,9 +79,20 @@ typedef struct {
 } editor_t;
 
 #define WIDTH   (e->width)
-#define TEXT_H  (e->text_height)
-#define HEIGHT  (TEXT_H + STATUS_H)
+#define HEIGHT  (e->height)
+#define TEXT_H  (HEIGHT - STATUS_H - panel_height(e))
 #define LINE_H  TEXTEDIT_LINE_H
+
+/* Im Textfeld zählt x ab der ersten Spalte; links davon stehen die Zeilennummern. */
+static int text_x(const editor_t *e, int x)
+{
+    return x - (textedit_width(&e->edit, true) - textedit_width(&e->edit, false));
+}
+
+static int panel_height(const editor_t *e)
+{
+    return e->mode == MODE_OPEN ? 0 : e->panel * PANEL_ROW + (e->panel ? 4 : 0);
+}
 
 static void set_message(editor_t *e, bool warning, const char *text)
 {
@@ -302,21 +328,72 @@ static void draw_open(editor_t *e, surface_t *s)
     }
 }
 
-/* Die Statuszeile beim Suchen: das Suchfeld, rechts, was dabei herauskam */
-static void draw_find(editor_t *e, surface_t *s)
+/* --- Die Leiste zum Suchen und Ersetzen --- */
+
+enum { P_BACK, P_NEXT, P_EXACT, P_CLOSE, P_REPLACE, P_ALL, PANEL_BUTTONS };
+
+static rect_t panel_button(const editor_t *e, int i)
 {
-    const int y = TEXT_H + 5;
-    const char *hint = e->message[0] ? e->message
-                                     : "Enter weiter   Umschalt+Enter zurück   Esc fertig";
-    int x = gfx_text(s, 8, y, "Suchen: ", C_STATUS_TXT, true);
-    int width = gfx_text_width(e->find);
-    if (e->find_fresh)
-        gfx_fill(s, x, y, width, FONT_H, C_MARKED);
-    gfx_text(s, x, y, e->find, C_STATUS_TXT, false);
-    gfx_fill(s, x + width + 1, y, 2, FONT_H, C_STATUS_TXT);
-    int hint_x = WIDTH - 8 - gfx_text_width(hint);
-    if (hint_x > x + width + 16)
-        gfx_text(s, hint_x, y, hint, e->warning ? C_WARN : C_STATUS_TXT, false);
+    static const int right[PANEL_BUTTONS] = { 146, 114, 82, 36, 146, 58 };
+    static const int w[PANEL_BUTTONS] = { 28, 28, 34, 28, 84, 50 };
+    return rect_make(WIDTH - right[i], TEXT_H + 5 + (i >= P_REPLACE ? PANEL_ROW : 0), w[i], 26);
+}
+
+static rect_t field_rect(const editor_t *e, focus_t field)
+{
+    return rect_make(8 + LABEL_W, TEXT_H + 5 + (field == FOCUS_WITH ? PANEL_ROW : 0),
+                     WIDTH - 154 - 8 - LABEL_W, 26);
+}
+
+static pattern_t pattern(const editor_t *e)
+{
+    return (pattern_t){ e->find.text, e->find.len, e->exact };
+}
+
+static void draw_field(const editor_t *e, surface_t *s, focus_t which, const char *label,
+                       const char *note, uint32_t colour)
+{
+    const field_t *f = which == FOCUS_FIND ? &e->find : &e->with;
+    rect_t r = field_rect(e, which);
+    const bool focused = e->focus == which;
+    const int y = r.y + 5, width = gfx_text_width(f->text), room = r.w - 14;
+    int x = r.x + 6 - (width > room ? width - room : 0);    /* zu lang: Das Ende ist zu sehen */
+
+    gfx_text(s, 8, y, label, C_STATUS_TXT, false);
+    gfx_fill(s, r.x, r.y, r.w, r.h, C_BACKGROUND);
+    gfx_frame(s, r.x, r.y, r.w, r.h, focused ? C_FOCUS : C_MUTED);
+    if (width + gfx_text_width(note) + 24 < r.w)
+        gfx_text(s, r.x + r.w - 7 - gfx_text_width(note), y, note, C_MUTED, false);
+    gfx_set_clip(s, rect_make(r.x + 2, r.y + 1, r.w - 4, r.h - 2));
+    if (focused && e->fresh)
+        gfx_fill(s, x, y, width, FONT_H, C_SELECTED);
+    gfx_text(s, x, y, f->text, colour, false);
+    if (focused)
+        gfx_fill(s, x + width + 1, y, 2, FONT_H, C_TEXT);
+    gfx_reset_clip(s);
+}
+
+static void draw_panel(const editor_t *e, surface_t *s)
+{
+    static const char *const label[PANEL_BUTTONS] = { "<", ">", "Aa", "x", "Ersetzen", "Alle" };
+    char note[32] = "";
+    int number, count = 1;
+    if (e->find.len > 0) {
+        const pattern_t what = pattern(e);
+        count = textedit_count(&e->edit, &what, &number);
+        if (count == 0)
+            strlcpy(note, "nichts gefunden", sizeof(note));
+        else if (number)
+            ksnprintf(note, sizeof(note), "%d von %d", number, count);
+        else
+            ksnprintf(note, sizeof(note), "%d gefunden", count);
+    }
+    gfx_fill(s, 0, TEXT_H, WIDTH, panel_height(e), C_PANEL);
+    draw_field(e, s, FOCUS_FIND, "Suchen", note, count ? C_TEXT : C_MISSING);
+    if (e->panel == PANEL_REPLACE)
+        draw_field(e, s, FOCUS_WITH, "Ersetzen", e->with.len ? "" : "durch nichts", C_TEXT);
+    for (int i = 0; i < (e->panel == PANEL_REPLACE ? PANEL_BUTTONS : P_REPLACE); i++)
+        ui_button(s, panel_button(e, i), label[i], i == P_EXACT && e->exact);
 }
 
 static int marked_characters(const textedit_t *t)
@@ -329,28 +406,41 @@ static int marked_characters(const textedit_t *t)
     return count;
 }
 
+/* So viele Spalten und Zeilen, wie über die Leiste und die Statuszeile passen */
+static void layout(editor_t *e)
+{
+    textedit_t *t = &e->edit;
+    int fixed = textedit_width(t, true) - t->columns * FONT_W;
+    int columns = (WIDTH - fixed) / FONT_W, rows = (TEXT_H - 8) / LINE_H;
+    if (e->mode != MODE_OPEN && (columns != t->columns || rows != t->rows))
+        textedit_resize(t, columns, rows);
+}
+
 static void draw(editor_t *e)
 {
     surface_t *s = window_surface(e->window);
     char status[FS_PATH_MAX + 64], marked[48];
 
+    layout(e);
     if (e->mode == MODE_OPEN) {
         draw_open(e, s);
     } else {
         /* Das Textfeld füllt das Fenster nur auf ganze Zeichen genau. */
         gfx_fill(s, 0, 0, WIDTH, TEXT_H, C_BACKGROUND);
+        gfx_fill(s, 0, 0, -text_x(e, 0), TEXT_H, TEXTEDIT_GUTTER);
         textedit_draw(&e->edit, s, 0, 0, true);
+        if (e->panel)
+            draw_panel(e, s);
     }
 
-    gfx_fill(s, 0, TEXT_H, WIDTH, STATUS_H, C_STATUS);
+    const int status_y = HEIGHT - STATUS_H + 5;
+    gfx_fill(s, 0, HEIGHT - STATUS_H, WIDTH, STATUS_H, C_STATUS);
     if (e->mode == MODE_UNSAVED) {
         ksnprintf(status, sizeof(status),
                   "Ungesicherte Änderungen:  S speichern   V verwerfen   Esc zurück");
-        gfx_text(s, 8, TEXT_H + 5, status, C_WARN, true);
-    } else if (e->mode == MODE_FIND) {
-        draw_find(e, s);
+        gfx_text(s, 8, status_y, status, C_WARN, true);
     } else if (e->mode == MODE_OPEN) {
-        gfx_text(s, 8, TEXT_H + 5,
+        gfx_text(s, 8, status_y,
                  e->message[0] ? e->message
                                : "Namen tippen, anklicken oder Pfeiltasten   Enter öffnen   Esc zurück",
                  e->message[0] && e->warning ? C_WARN : C_STATUS_TXT, false);
@@ -359,17 +449,20 @@ static void draw(editor_t *e)
         textedit_position(&e->edit, &line, &column);
         ksnprintf(status, sizeof(status), "%s%s   Zeile %d, Spalte %d", e->path,
                   e->edit.modified ? " *" : "", line, column);
-        int x = gfx_text(s, 8, TEXT_H + 5, status, C_STATUS_TXT, true);
-        const char *hint = e->message[0] ? e->message
-                                         : "Strg+S speichern   Strg+O öffnen   Strg+F suchen";
-        int count = e->message[0] ? 0 : marked_characters(&e->edit);
+        int x = gfx_text(s, 8, status_y, status, C_STATUS_TXT, true);
+        const char *hint =
+            e->message[0]            ? e->message
+            : e->focus == FOCUS_FIND ? "Enter weiter   Umschalt+Enter zurück   Esc fertig"
+            : e->focus == FOCUS_WITH ? "Enter ersetzt   Strg+Enter ersetzt alle   Esc fertig"
+                                     : "Strg+S speichern   Strg+F suchen   Strg+H ersetzen";
+        int count = e->message[0] || e->focus != FOCUS_TEXT ? 0 : marked_characters(&e->edit);
         if (count > 0) {
             ksnprintf(marked, sizeof(marked), "%d Zeichen markiert", count);
             hint = marked;
         }
         int hint_x = WIDTH - 8 - gfx_text_width(hint);
         if (hint_x > x + 16)
-            gfx_text(s, hint_x, TEXT_H + 5, hint,
+            gfx_text(s, hint_x, status_y, hint,
                      e->message[0] && e->warning ? C_WARN : C_STATUS_TXT, false);
     }
     window_invalidate(e->window, 0, 0, WIDTH, HEIGHT);
@@ -418,70 +511,7 @@ static bool key_open(editor_t *e, int key, int mods)
     return false;
 }
 
-/* --- Suchen ------------------------------------------------------------------------------- */
-
-/* step wie bei textedit_find() */
-static void find(editor_t *e, int step)
-{
-    find_t found = textedit_find(&e->edit, e->find, e->find_len, step);
-    if (e->find_len == 0)
-        set_message(e, false, "");
-    else if (found == FIND_NOTHING)
-        set_message(e, true, "Nicht gefunden");
-    else if (found == FIND_WRAPPED && step)
-        set_message(e, false, step > 0 ? "Am Ende angekommen - weiter von vorn"
-                                       : "Am Anfang angekommen - weiter von hinten");
-    else
-        set_message(e, false, "");
-}
-
-/* Öffnet das Suchfeld; was markiert ist, wird gleich gesucht. */
-static void start_find(editor_t *e)
-{
-    const textedit_t *t = &e->edit;
-    size_t from, to;
-    bool line = textedit_selection(t, &from, &to) && to - from < sizeof(e->find);
-    for (size_t i = from; i < to && line; i++)
-        line = t->text[i] != '\n';
-    if (line) {
-        memcpy(e->find, t->text + from, to - from);
-        e->find_len = to - from;
-        e->find[e->find_len] = '\0';
-    }
-    e->find_fresh = e->find_len > 0;
-    e->mode = MODE_FIND;
-    set_message(e, false, "");
-}
-
-/* false: Die Taste gehört nicht zum Suchfeld. */
-static bool key_find(editor_t *e, int key, int mods)
-{
-    if (key == 27) {
-        e->mode = MODE_EDIT;
-        set_message(e, false, "");
-        return true;
-    }
-    if (key == '\n' || key == KEY_F3) {
-        e->find_fresh = false;
-        find(e, mods & MOD_SHIFT ? -1 : 1);
-        return true;
-    }
-    bool copy = (mods & MOD_CTRL) && key == 3;
-    bool typed = key == '\b' || (key >= ' ' && key < 0x800 && !(mods & MOD_CTRL)) ||
-                 ((mods & MOD_CTRL) && (key == 22 || key == 24));
-    if (!copy && !typed)
-        return false;
-    if (typed && e->find_fresh && !((mods & MOD_CTRL) && key == 24)) {
-        e->find_len = 0;
-        e->find[0] = '\0';
-    }
-    textline_key(e->find, &e->find_len, sizeof(e->find), key, mods, 0);
-    if (typed) {
-        e->find_fresh = false;
-        find(e, 0);                     /* gleich mitsuchen */
-    }
-    return true;
-}
+/* --- Suchen und Ersetzen ------------------------------------------------------------------ */
 
 /* Zu wenig Speicher oder zu viel Text: Das soll niemand übersehen. */
 static void check_refused(editor_t *e)
@@ -493,29 +523,172 @@ static void check_refused(editor_t *e)
     sound_play(SOUND_ERROR);
 }
 
-static void key_edit(editor_t *e, int key, int mods)
+/* step wie bei textedit_find() */
+static find_t find(editor_t *e, int step)
 {
-    if (e->mode == MODE_FIND) {
-        if (key_find(e, key, mods))
-            return;
-        e->mode = MODE_EDIT;            /* gilt dem Text: Das Suchen ist beendet */
+    const pattern_t what = pattern(e);
+    find_t found = textedit_find(&e->edit, &what, step);
+    if (e->find.len == 0)
+        set_message(e, false, "");
+    else if (found == FIND_NOTHING)
+        set_message(e, true, "Nicht gefunden");
+    else if (found == FIND_WRAPPED && step)
+        set_message(e, false, step > 0 ? "Am Ende angekommen - weiter von vorn"
+                                       : "Am Anfang angekommen - weiter von hinten");
+    else
+        set_message(e, false, "");
+    return found;
+}
+
+static void set_focus(editor_t *e, focus_t focus)
+{
+    e->focus = focus;
+    e->fresh = focus == FOCUS_FIND ? e->find.len > 0 : focus == FOCUS_WITH && e->with.len > 0;
+}
+
+/* Öffnet die Leiste; was markiert ist, wird gleich gesucht. */
+static void start_find(editor_t *e, panel_t panel)
+{
+    const textedit_t *t = &e->edit;
+    size_t from, to;
+    bool line = textedit_selection(t, &from, &to) && to - from < sizeof(e->find.text);
+    for (size_t i = from; i < to && line; i++)
+        line = t->text[i] != '\n' && t->text[i] != '\t';
+    if (line) {
+        memcpy(e->find.text, t->text + from, to - from);
+        e->find.len = to - from;
+        e->find.text[e->find.len] = '\0';
     }
+    e->panel = panel;
+    set_focus(e, FOCUS_FIND);
     set_message(e, false, "");
-    if ((mods & MOD_CTRL) && key == 6) {                /* Strg+F */
-        start_find(e);
-    } else if (key == KEY_F3) {
-        if (e->find_len == 0)
-            start_find(e);
+}
+
+static void close_panel(editor_t *e)
+{
+    e->panel = PANEL_NONE;
+    set_focus(e, FOCUS_TEXT);
+    set_message(e, false, "");
+}
+
+/* Ersetzt die markierte Fundstelle und geht zur nächsten; ist keine markiert, nur das. */
+static void replace_one(editor_t *e)
+{
+    const pattern_t what = pattern(e);
+    if (e->find.len == 0) {
+        set_message(e, true, "Erst eintragen, was gesucht wird");
+        return;
+    }
+    bool done = textedit_replace(&e->edit, &what, e->with.text, e->with.len);
+    if (e->edit.refused) {
+        check_refused(e);
+        return;
+    }
+    if (find(e, 0) == FIND_NOTHING && done)
+        set_message(e, false, "Ersetzt - das war die letzte Stelle");
+    else if (done && !e->message[0])
+        set_message(e, false, "Ersetzt");
+}
+
+static void replace_all(editor_t *e)
+{
+    char text[80];
+    const pattern_t what = pattern(e);
+    if (e->find.len == 0) {
+        set_message(e, true, "Erst eintragen, was gesucht wird");
+        return;
+    }
+    int count = textedit_replace_all(&e->edit, &what, e->with.text, e->with.len);
+    if (count > 0)
+        ksnprintf(text, sizeof(text), "%d %s ersetzt   (Strg+Z nimmt es zurück)", count,
+                  count == 1 ? "Stelle" : "Stellen");
+    else
+        strlcpy(text, "Nicht gefunden", sizeof(text));
+    set_message(e, count == 0, text);
+    check_refused(e);
+}
+
+static void toggle_exact(editor_t *e)
+{
+    e->exact = !e->exact;
+    find(e, 0);
+    if (!e->message[0])
+        set_message(e, false, e->exact ? "Groß- und Kleinschreibung zählt"
+                                       : "Groß- und Kleinschreibung ist egal");
+}
+
+/* Eine Taste, während ein Feld der Leiste dran ist. false: Sie gehört nicht dorthin. */
+static bool key_field(editor_t *e, int key, int mods)
+{
+    field_t *f = e->focus == FOCUS_FIND ? &e->find : &e->with;
+    if (key == '\t') {
+        if (e->panel == PANEL_REPLACE)
+            set_focus(e, e->focus == FOCUS_FIND ? FOCUS_WITH : FOCUS_FIND);
+        return true;
+    }
+    if (key == '\n') {
+        e->fresh = false;
+        if (e->panel == PANEL_REPLACE && (mods & MOD_CTRL))
+            replace_all(e);
+        else if (e->focus == FOCUS_WITH)
+            replace_one(e);
         else
             find(e, mods & MOD_SHIFT ? -1 : 1);
-    } else if ((mods & MOD_CTRL) && key == 19) {        /* Strg+S */
+        return true;
+    }
+    if ((mods & MOD_CTRL) && key == 1) {                /* Strg+A */
+        e->fresh = f->len > 0;
+        return true;
+    }
+    const bool cut = (mods & MOD_CTRL) && key == 24, copy = (mods & MOD_CTRL) && key == 3;
+    const bool typed = cut || key == '\b' || ((mods & MOD_CTRL) && key == 22) ||
+                       (key >= ' ' && key < 0x800 && !(mods & MOD_CTRL));
+    if (!copy && !typed)
+        return false;
+    if (typed && !cut && e->fresh) {
+        f->len = 0;
+        f->text[0] = '\0';
+    }
+    textline_key(f->text, &f->len, sizeof(f->text), key, mods, 0);
+    if (typed)
+        e->fresh = false;
+    if (typed && e->focus == FOCUS_FIND)
+        find(e, 0);                     /* gleich mitsuchen */
+    return true;
+}
+
+static void key_edit(editor_t *e, int key, int mods)
+{
+    const bool ctrl = mods & MOD_CTRL;
+    if (key == 27 && e->panel) {
+        close_panel(e);
+        return;
+    }
+    if (e->focus != FOCUS_TEXT && key_field(e, key, mods))
+        return;
+    set_message(e, false, "");
+    if (ctrl && key == 6) {                             /* Strg+F */
+        start_find(e, e->panel == PANEL_REPLACE ? PANEL_REPLACE : PANEL_FIND);
+    } else if (key == KEY_CTRL_H) {
+        start_find(e, PANEL_REPLACE);
+    } else if (ctrl && key == 7 && e->panel) {          /* Strg+G */
+        toggle_exact(e);
+    } else if (key == KEY_F3) {
+        if (e->find.len == 0)
+            start_find(e, PANEL_FIND);
+        else
+            find(e, mods & MOD_SHIFT ? -1 : 1);
+    } else if (ctrl && key == 19) {                     /* Strg+S */
         save_file(e);
-    } else if ((mods & MOD_CTRL) && key == 15) {        /* Strg+O */
+    } else if (ctrl && key == 15) {                     /* Strg+O */
         if (e->edit.modified)
             set_message(e, true, "Erst speichern (Strg+S) - es gibt Änderungen");
         else
             start_open(e);
     } else {
+        /* Was nicht in ein Feld gehört, gilt dem Text; die Pfeile führen auch dorthin zurück. */
+        if (key >= KEY_UP && key <= KEY_DELETE)
+            set_focus(e, FOCUS_TEXT);
         textedit_key(&e->edit, key, mods);
         check_refused(e);
     }
@@ -523,16 +696,10 @@ static void key_edit(editor_t *e, int key, int mods)
 
 /* --- Maus und Menü ------------------------------------------------------------------------- */
 
-/* Im Textfeld zählt x ab der ersten Spalte; links davon stehen die Zeilennummern. */
-static int text_x(const editor_t *e, int x)
-{
-    return x - (textedit_width(&e->edit, true) - textedit_width(&e->edit, false));
-}
-
 static void mouse_edit(editor_t *e, const event_t *ev)
 {
     if (ev->type == EV_MOUSE_DOWN && ev->y < TEXT_H) {
-        e->mode = MODE_EDIT;
+        set_focus(e, FOCUS_TEXT);
         set_message(e, false, "");
         textedit_press(&e->edit, text_x(e, ev->x), ev->y, (ev->run - 1) % 3 + 1,
                        ev->mods & MOD_SHIFT);
@@ -544,18 +711,46 @@ static void mouse_edit(editor_t *e, const event_t *ev)
     e->drag_y = ev->y;
 }
 
-enum { CMD_FIND = 1, CMD_SAVE };
+static void click_panel(editor_t *e, int x, int y)
+{
+    int hit = PANEL_BUTTONS;
+    for (int i = 0; i < (e->panel == PANEL_REPLACE ? PANEL_BUTTONS : P_REPLACE); i++) {
+        if (rect_contains(panel_button(e, i), x, y))
+            hit = i;
+    }
+    switch (hit) {
+    case P_BACK:    find(e, -1); break;
+    case P_NEXT:    find(e, 1); break;
+    case P_EXACT:   toggle_exact(e); break;
+    case P_CLOSE:   close_panel(e); break;
+    case P_REPLACE: replace_one(e); break;
+    case P_ALL:     replace_all(e); break;
+    default:
+        /* Der erste Klick in ein Feld nimmt es ganz, der nächste setzt die Schreibmarke ans Ende. */
+        for (focus_t f = FOCUS_FIND; f <= (e->panel == PANEL_REPLACE ? FOCUS_WITH : FOCUS_FIND); f++) {
+            if (!rect_contains(field_rect(e, f), x, y))
+                continue;
+            if (e->focus == f)
+                e->fresh = false;
+            else
+                set_focus(e, f);
+        }
+    }
+}
+
+enum { CMD_FIND = 1, CMD_REPLACE, CMD_SAVE };
 
 static void show_menu(editor_t *e, int x, int y)
 {
-    menu_item_t items[TEXTEDIT_MENU + 3];
+    menu_item_t items[TEXTEDIT_MENU + 4];
     int n;
-    e->mode = MODE_EDIT;
+    set_focus(e, FOCUS_TEXT);
     set_message(e, false, "");
     textedit_context(&e->edit, text_x(e, x), y);
     n = textedit_menu(&e->edit, items);
     items[n++] = (menu_item_t){ NULL, NULL, 0, false };
     items[n++] = (menu_item_t){ "Suchen", "Strg+F", CMD_FIND, false };
+    items[n++] = (menu_item_t){ "Ersetzen", "Strg+H", CMD_REPLACE, false };
     items[n++] = (menu_item_t){ "Speichern", "Strg+S", CMD_SAVE, false };
     window_show_menu(e->window, x, y, items, n);
 }
@@ -565,8 +760,8 @@ static void menu_command(editor_t *e, int id)
     if (e->mode != MODE_EDIT)
         return;
     set_message(e, false, "");
-    if (id == CMD_FIND)
-        start_find(e);
+    if (id == CMD_FIND || id == CMD_REPLACE)
+        start_find(e, id == CMD_REPLACE ? PANEL_REPLACE : PANEL_FIND);
     else if (id == CMD_SAVE)
         save_file(e);
     else
@@ -584,6 +779,28 @@ static void click_open(editor_t *e, int x, int y)
     }
 }
 
+/*
+ * Eine Datei wird über das Fenster gezogen (EV_DRAG) oder darauf losgelassen
+ * (EV_DROP). Gibt es hier ungesicherte Änderungen, öffnet sie sich daneben.
+ */
+static void drag_files(editor_t *e, event_type_t type)
+{
+    char path[FS_PATH_MAX];
+    drag_t *d = type == EV_DRAG ? window_drag(e->window) : window_take_drop(e->window);
+    const char *paths = d ? d->paths : "";
+    const bool good = d && d->kind == DRAG_FILES && d->count == 1 && fs_next_path(&paths, path) &&
+                      !fs_is_folder(path);
+    if (type == EV_DRAG)
+        window_answer_drag(e->window, !good              ? NULL
+                                      : e->edit.modified ? "In neuem Fenster öffnen"
+                                                         : "Hier öffnen");
+    else if (good && !e->edit.modified)
+        open_file(e, path);
+    else if (good && !gui_launch_with("editor", path))
+        set_message(e, true, "Das Fenster ließ sich nicht öffnen");
+    drag_release(d);
+}
+
 void editor_app(void *arg)
 {
     char *path = arg;                   /* Pfad der Datei (kmalloc) oder NULL */
@@ -591,13 +808,14 @@ void editor_app(void *arg)
     if (e) {
         textedit_init(&e->edit, COLS, ROWS);
         e->width = textedit_width(&e->edit, true);
-        e->text_height = textedit_height(&e->edit);
+        e->height = textedit_height(&e->edit) + STATUS_H;
         e->window = window_create("Editor", WIDTH, HEIGHT);
     }
     if (e && e->window) {
         window_set_icon(e->window, ICON_EDITOR);
         window_set_resizable(e->window, 46 * FONT_W, 10 * LINE_H + STATUS_H);
         window_own_key(e->window, KEY_F3);
+        window_accept_drops(e->window);
     }
     if (!e || !e->window) {
         kfree(e);
@@ -624,17 +842,14 @@ void editor_app(void *arg)
             textedit_drag(&e->edit, text_x(e, e->drag_x), e->drag_y);
             continue;
         }
-        const bool editing = e->mode == MODE_EDIT || e->mode == MODE_FIND;
+        const bool editing = e->mode == MODE_EDIT;
         if (ev.type == EV_MOUSE_UP || ev.type == EV_KEY || ev.type == EV_CLOSE)
             e->dragging = false;
         if (ev.type == EV_RESIZE) {
-            /* So viele Spalten und Zeilen, wie in die neue Fläche passen */
-            int fixed = textedit_width(&e->edit, true) - e->edit.columns * FONT_W;
             if (window_resize(e->window, ev.x, ev.y)) {
                 e->width = ev.x;
-                e->text_height = ev.y - STATUS_H;
-                textedit_resize(&e->edit, (ev.x - fixed) / FONT_W,
-                                (e->text_height - 8) / LINE_H);
+                e->height = ev.y;
+                layout(e);
                 if (e->mode == MODE_OPEN)
                     reveal(e);
             }
@@ -665,6 +880,10 @@ void editor_app(void *arg)
             e->top -= ev.y * 3;
             e->top = e->top > max ? max : e->top;
             e->top = e->top < 0 ? 0 : e->top;
+        } else if (ev.type == EV_DRAG || ev.type == EV_DROP) {
+            drag_files(e, ev.type);
+        } else if (ev.type == EV_MOUSE_DOWN && editing && ev.y >= TEXT_H) {
+            click_panel(e, ev.x, ev.y);
         } else if ((ev.type == EV_MOUSE_DOWN || ev.type == EV_MOUSE_MOVE) && editing) {
             mouse_edit(e, &ev);
         } else if (ev.type == EV_CONTEXT && editing && ev.y < TEXT_H) {

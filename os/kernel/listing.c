@@ -82,3 +82,18 @@ void format_listed_size(const listed_t *item, char *out, size_t n)
     else
         ksnprintf(out, n, item->size == 1 ? "1 Eintrag" : "%u Einträge", (uint32_t)item->size);
 }
+
+void paths_as_text(const char *paths, bool quotes, char *out, size_t size)
+{
+    char path[FS_PATH_MAX];
+    size_t n = 0;
+    out[0] = '\0';
+    while (fs_next_path(&paths, path)) {
+        bool quoted = quotes;
+        for (const char *p = path; *p; p++)
+            quoted = quoted || *p == ' ';
+        if (n + strlen(path) + 5 > size)
+            break;
+        n += (size_t)ksnprintf(out + n, size - n, quoted ? "\"/%s\" " : "/%s ", path);
+    }
+}

@@ -11,7 +11,6 @@
 #define HISTORY_MAX  (16u * 1024 * 1024)        /* ältere Schritte fallen weg */
 
 #define C_BACKGROUND RGB(252, 252, 250)
-#define C_GUTTER     RGB(236, 236, 232)
 #define C_NUMBER     RGB(150, 152, 158)
 #define C_TEXT       RGB(34, 38, 48)
 #define C_LINE       RGB(240, 244, 252)         /* Zeile mit der Schreibmarke */
@@ -930,7 +929,7 @@ void textedit_scroll(textedit_t *t, int lines)
         t->top = line_end(t, t->top) + 1;
 }
 
-/* --- Suchen ---------------------------------------------------------------------------------- */
+/* --- Suchen und Ersetzen --------------------------------------------------------------------- */
 
 /* Großbuchstaben wie kleine, auch Umlaute (in UTF-8 folgen sie auf das Byte C3). */
 static uint8_t fold(uint8_t c, uint8_t before)
@@ -940,19 +939,30 @@ static uint8_t fold(uint8_t c, uint8_t before)
     return before == 0xC3 && c >= 0x80 && c <= 0x9E && c != 0x97 ? (uint8_t)(c + 32) : c;
 }
 
-static bool matches(const textedit_t *t, size_t pos, const char *what, size_t len)
+/* Steht es an dieser Stelle? (Dahinter muss noch Platz dafür sein.) */
+static bool matches(const textedit_t *t, size_t pos, const pattern_t *what)
 {
-    for (size_t i = 0; i < len; i++) {
-        uint8_t a = (uint8_t)t->text[pos + i], b = (uint8_t)what[i];
-        if (fold(a, i ? (uint8_t)t->text[pos + i - 1] : 0) != fold(b, i ? (uint8_t)what[i - 1] : 0))
+    if (what->exact)
+        return memcmp(t->text + pos, what->text, what->len) == 0;
+    for (size_t i = 0; i < what->len; i++) {
+        uint8_t a = (uint8_t)t->text[pos + i], b = (uint8_t)what->text[i];
+        if (fold(a, i ? (uint8_t)t->text[pos + i - 1] : 0) !=
+            fold(b, i ? (uint8_t)what->text[i - 1] : 0))
             return false;
     }
     return true;
 }
 
-find_t textedit_find(textedit_t *t, const char *what, size_t len, int step)
+/* Ist genau eine Fundstelle markiert? */
+static bool on_match(const textedit_t *t, const pattern_t *what)
 {
     size_t from, to;
+    return textedit_selection(t, &from, &to) && to - from == what->len && matches(t, from, what);
+}
+
+find_t textedit_find(textedit_t *t, const pattern_t *what, int step)
+{
+    size_t from, to, len = what->len;
     textedit_selection(t, &from, &to);
     if (len == 0 || len > t->len)
         return FIND_NOTHING;
@@ -966,7 +976,7 @@ find_t textedit_find(textedit_t *t, const char *what, size_t len, int step)
         size_t at = step < 0 ? start - i : start + i;
         bool wrapped = step < 0 ? at < places : at >= places;
         at %= places;
-        if (matches(t, at, what, len)) {
+        if (matches(t, at, what)) {
             t->anchor = at;
             t->cursor = at + len;
             t->sealed = true;
@@ -975,6 +985,87 @@ find_t textedit_find(textedit_t *t, const char *what, size_t len, int step)
         }
     }
     return FIND_NOTHING;
+}
+
+int textedit_count(const textedit_t *t, const pattern_t *what, int *number)
+{
+    size_t from, to;
+    int count = 0;
+    textedit_selection(t, &from, &to);
+    *number = 0;
+    for (size_t p = 0; what->len > 0 && p + what->len <= t->len; p++) {
+        if (!matches(t, p, what))
+            continue;
+        count++;
+        if (p == from && on_match(t, what))
+            *number = count;
+    }
+    return count;
+}
+
+bool textedit_replace(textedit_t *t, const pattern_t *what, const char *with, size_t len)
+{
+    size_t from, to;
+    textedit_selection(t, &from, &to);
+    if (!on_match(t, what) || !replace(t, from, to, with, len, STEP_OTHER))
+        return false;
+    finish(t);
+    return true;
+}
+
+/* Wo eine Stelle nach dem Ersetzen liegt; from und to waren die Fundstelle, fresh ihr neues Ende. */
+static void follow(size_t old, size_t *now, size_t from, size_t to, size_t fresh)
+{
+    if (old >= to)
+        *now = fresh + (old - to);
+    else if (old > from)
+        *now = fresh;
+}
+
+int textedit_replace_all(textedit_t *t, const pattern_t *what, const char *with, size_t len)
+{
+    /* Ersetzt wird das ganze Stück von der ersten bis zur letzten Fundstelle. */
+    size_t first = 0, last = 0, count = 0;
+    for (size_t p = 0; what->len > 0 && p + what->len <= t->len; ) {
+        if (!matches(t, p, what)) {
+            p++;
+            continue;
+        }
+        if (count++ == 0)
+            first = p;
+        p += what->len;
+        last = p;
+    }
+    if (count == 0)
+        return 0;
+    size_t size = last - first - count * what->len + count * len, n = 0;
+    char *fresh = t->len - (last - first) + size > TEXTEDIT_MAX ? NULL : kmalloc(size + 1);
+    if (!fresh) {
+        t->refused = true;
+        return -1;
+    }
+
+    /* Schreibmarke und Ausschnitt bleiben bei dem Text, bei dem sie waren. */
+    size_t cursor = t->cursor, top = t->top;
+    for (size_t p = first; p < last; ) {
+        if (p + what->len > last || !matches(t, p, what)) {
+            fresh[n++] = t->text[p++];
+            continue;
+        }
+        memcpy(fresh + n, with, len);
+        n += len;
+        follow(t->cursor, &cursor, p, p + what->len, first + n);
+        follow(t->top, &top, p, p + what->len, first + n);
+        p += what->len;
+    }
+    bool done = replace(t, first, last, fresh, n, STEP_OTHER);
+    kfree(fresh);
+    if (!done)
+        return -1;
+    select_after(t, cursor, cursor);
+    t->top = line_start(t, top);
+    t->wanted_column = column_of(t, t->cursor);
+    return (int)count;
 }
 
 /* --- Zeichnen -------------------------------------------------------------------------- */
@@ -1001,7 +1092,7 @@ void textedit_draw(const textedit_t *t, surface_t *s, int x, int y, bool numbers
 
     gfx_fill(s, x, y, width, height, C_BACKGROUND);
     if (numbers)
-        gfx_fill(s, x, y, gutter, height, C_GUTTER);
+        gfx_fill(s, x, y, gutter, height, TEXTEDIT_GUTTER);
 
     for (int row = 0; row < t->rows; row++, number++) {
         int line_y = y + 4 + row * TEXTEDIT_LINE_H;

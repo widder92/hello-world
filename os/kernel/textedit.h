@@ -13,6 +13,7 @@
 #include "gui.h"
 
 #define TEXTEDIT_LINE_H (FONT_H + 1)
+#define TEXTEDIT_GUTTER RGB(236, 236, 232) /* hinter den Zeilennummern */
 #define TEXTEDIT_MAX    (4u * 1024 * 1024)
 
 struct edit_step;
@@ -80,13 +81,35 @@ void textedit_scroll(textedit_t *t, int lines);
 
 /* Was ist markiert? false: nichts (dann ist from gleich to). */
 bool textedit_selection(const textedit_t *t, size_t *from, size_t *to);
+
+/* Wonach gesucht wird: ein Stück Text (UTF-8) */
+typedef struct {
+    const char *text;
+    size_t len;
+    bool exact;                         /* Groß- und Kleinschreibung muss stimmen */
+} pattern_t;
+
 /*
- * Sucht ohne Rücksicht auf Groß- und Kleinschreibung und markiert den Fund:
- * step 1 den nächsten, -1 den vorigen, 0 den ersten ab der Markierung (sie
- * selbst eingeschlossen). Am Ende geht es von vorn weiter.
+ * Sucht und markiert den Fund: step 1 den nächsten, -1 den vorigen, 0 den
+ * ersten ab der Markierung (sie selbst eingeschlossen). Am Ende geht es von
+ * vorn weiter.
  */
 typedef enum { FIND_NOTHING, FIND_FOUND, FIND_WRAPPED } find_t;
-find_t textedit_find(textedit_t *t, const char *what, size_t len, int step);
+find_t textedit_find(textedit_t *t, const pattern_t *what, int step);
+/* Wie viele Fundstellen gibt es? number erfährt, die wievielte gerade markiert ist (0: keine). */
+int textedit_count(const textedit_t *t, const pattern_t *what, int *number);
+/*
+ * Ersetzt die Fundstelle, die gerade markiert ist; die Schreibmarke steht
+ * danach dahinter. false: Markiert ist etwas anderes (oder es ging nicht:
+ * refused).
+ */
+bool textedit_replace(textedit_t *t, const pattern_t *what, const char *with, size_t len);
+/*
+ * Ersetzt alle Fundstellen in einem Schritt, den ein einziges "Rückgängig"
+ * zurücknimmt; die Schreibmarke bleibt an ihrer Stelle im Text. Liefert die
+ * Anzahl, -1: Es ging nicht (refused).
+ */
+int textedit_replace_all(textedit_t *t, const pattern_t *what, const char *with, size_t len);
 
 /*
  * Die kleine Schwester für einzeilige Eingabefelder, bei denen die Schreibmarke
