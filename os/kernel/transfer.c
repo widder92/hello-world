@@ -16,6 +16,7 @@
 #include "sound.h"
 #include "string.h"
 #include "task.h"
+#include "textedit.h"
 #include "time.h"
 
 /* Das Fenster lässt sich vergrößern: Die beiden Listen wachsen mit. */
@@ -817,30 +818,6 @@ static void button_pressed(app_t *app, int button)
     }
 }
 
-/* Tippen in ein Textfeld; liefert false, wenn die Taste nichts mit Text zu tun hat. */
-static bool edit_text(char *text, size_t *len, size_t size, int key, bool spaces)
-{
-    if (key == '\b') {
-        while (*len > 0 && ((uint8_t)text[*len - 1] & 0xC0) == 0x80)
-            (*len)--;
-        if (*len > 0)
-            (*len)--;
-    } else if (key >= (spaces ? 32 : 33) && key < 0x800 && key != 127) {
-        if (*len + 3 >= size)
-            return true;
-        if (key < 0x80) {
-            text[(*len)++] = (char)key;
-        } else {
-            text[(*len)++] = (char)(0xC0 | (key >> 6));
-            text[(*len)++] = (char)(0x80 | (key & 0x3F));
-        }
-    } else {
-        return false;
-    }
-    text[*len] = '\0';
-    return true;
-}
-
 static void key_pressed(app_t *app, int key, int mods)
 {
     if (app->prompt == PROMPT_TRUST || app->prompt == PROMPT_CONFIRM) {
@@ -861,8 +838,15 @@ static void key_pressed(app_t *app, int key, int mods)
             app->prompt = PROMPT_NONE;
             if (app->input_len > 0)
                 start_job(app, JOB_MKDIR, app->input, true);
-        } else if (key != '/') {
-            edit_text(app->input, &app->input_len, sizeof(app->input), key, true);
+        } else {
+            size_t n = 0;
+            textline_key(app->input, &app->input_len, sizeof(app->input), key, mods, 0);
+            for (size_t i = 0; i < app->input_len; i++) {       /* auch Eingefügtes ohne '/' */
+                if (app->input[i] != '/')
+                    app->input[n++] = app->input[i];
+            }
+            app->input[n] = '\0';
+            app->input_len = n;
         }
         return;
     }
@@ -882,8 +866,8 @@ static void key_pressed(app_t *app, int key, int mods)
         if (key == '\n')
             action_connect(app);
         else
-            edit_text(app->field[app->focus], &app->field_len[app->focus],
-                      sizeof(app->field[0]), key, app->focus == F_PASSWORD);
+            textline_key(app->field[app->focus], &app->field_len[app->focus], sizeof(app->field[0]),
+                         key, mods, app->focus == F_PASSWORD ? LINE_SECRET : LINE_NO_SPACES);
         return;
     }
 

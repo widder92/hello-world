@@ -117,7 +117,7 @@ static unsigned raw_head, raw_tail;
 static uint32_t gui_pid;
 static int mouse_x, mouse_y, mouse_buttons;
 static uint64_t click_time;             /* letzter Druck auf die linke Taste, für den Doppelklick */
-static int click_x, click_y, click_count;
+static int click_x, click_y, click_count, click_run;
 
 static window_t *drag_win;              /* Fenster wird gerade verschoben */
 static int drag_dx, drag_dy;
@@ -1543,10 +1543,12 @@ static void send_mouse(window_t *w, event_type_t type)
     rect_t c = client_rect(w);
     event_t ev = {
         .type = type,
+        .mods = keyboard_modifiers(),
         .x = mouse_x - c.x,
         .y = mouse_y - c.y,
         .buttons = mouse_buttons,
         .clicks = type == EV_MOUSE_DOWN ? click_count : 0,
+        .run = type == EV_MOUSE_DOWN ? click_run : 0,
     };
     post_event(w, &ev);
 }
@@ -1851,6 +1853,7 @@ static void count_click(void)
     int dx = mouse_x - click_x, dy = mouse_y - click_y;
     bool again = click_time && now - click_time < (uint64_t)setting(SET_DOUBLE_CLICK) && dx * dx + dy * dy <= 25;
     click_count = again ? click_count % 2 + 1 : 1;
+    click_run = again ? click_run + 1 : 1;
     click_time = now;
     click_x = mouse_x;
     click_y = mouse_y;

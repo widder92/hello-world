@@ -1,12 +1,18 @@
 /*
  * Dateien: der Dateimanager. Zeigt einen Ordner oder den Papierkorb als Liste;
  * Öffnen, Anlegen, Umbenennen, Kopieren, Verschieben (auch durch Ziehen mit
- * der Maus), Löschen, Zurückholen.
+ * der Maus), Löschen, Zurückholen - einzeln oder mehreres auf einmal.
+ *
+ * Markiert wird wie unter Windows: Klick, Strg und Umschalt mit Klick oder
+ * Pfeiltasten, oder ein Rahmen mit der Maus. Zwei Dinge sind dabei zu
+ * unterscheiden: was markiert ist (marks) und die eine Zeile, von der aus sich
+ * die Pfeiltasten bewegen (selected). Meist ist es dieselbe.
  *
  * Die Liste ist eine Kopie der Dateiverwaltung (fs.h). Ändert ein anderes
  * Programm etwas, fällt das an fs_generation() auf und sie wird neu gelesen.
  */
 #include "apps.h"
+#include "clipboard.h"
 #include "console.h"
 #include "font.h"
 #include "fs.h"
@@ -39,6 +45,8 @@
 #define DRAG_START   6           /* erst ab so vielen Pixeln wird aus einem Klick ein Ziehen */
 #define PLACES_MAX   24          /* so viele Ordner kennt die Seitenleiste höchstens */
 #define CRUMBS_MAX   12
+#define OPEN_MAX     8           /* so viele Dateien öffnen sich höchstens auf einmal */
+#define EDGE_MS      60          /* Takt, in dem die Liste beim Ziehen an den Rand rollt */
 
 #define C_BACKGROUND RGB(255, 255, 255)
 #define C_PANEL      RGB(244, 246, 250)
@@ -48,6 +56,7 @@
 #define C_DISABLED   RGB(176, 182, 194)
 #define C_SELECTED   RGB(204, 224, 252)
 #define C_HOVER      RGB(234, 241, 252)
+#define C_FOCUS      RGB(130, 168, 222)
 #define C_ACCENT     RGB(48, 104, 196)
 #define C_ERROR      RGB(188, 44, 44)
 
@@ -57,8 +66,13 @@ typedef enum { MODE_LIST, MODE_RENAME, MODE_CONFIRM } explorer_mode_t;
 enum {
     CMD_NONE, CMD_OPEN, CMD_OPEN_WINDOW, CMD_EDIT, CMD_WALLPAPER, CMD_NEW, CMD_NEW_FOLDER,
     CMD_RENAME, CMD_CUT, CMD_COPY, CMD_PASTE, CMD_DUPLICATE, CMD_TRASH, CMD_PURGE,
-    CMD_RESTORE, CMD_EMPTY, CMD_UP,
+    CMD_RESTORE, CMD_EMPTY, CMD_UP, CMD_ALL,
 };
+
+/* Was aus einer gedrückten Maustaste in der Liste wird, sobald sich der Zeiger bewegt */
+typedef enum { PRESS_NONE, PRESS_DRAG, PRESS_FRAME } press_t;
+/* ... und was beim Loslassen geschieht, wenn er sich nicht bewegt hat */
+typedef enum { THEN_NOTHING, THEN_ONLY_THIS, THEN_UNMARK } then_t;
 
 typedef struct {
     window_t *window;
@@ -70,28 +84,32 @@ typedef struct {
     char places[PLACES_MAX][FS_NAME_MAX];       /* Ordner der obersten Ebene, für die Seitenleiste */
     int place_count;
     uint32_t generation;                /* Stand, den die Liste zeigt */
-    int selected;                       /* -1: nichts */
+    int selected;                       /* von hier aus bewegen sich die Pfeiltasten; -1: nirgends */
+    int anchor;                         /* das andere Ende beim Markieren mit Umschalt */
+    bool marks[FS_MAX_FILES];           /* welche Zeilen markiert sind ... */
+    int mark_count;                     /* ... und wie viele das sind */
     int top;                            /* erste sichtbare Zeile */
     int hover;                          /* Zeile unter dem Zeiger, -1: keine */
     sort_t sort;
     bool descending;
     bool scrolling;                     /* der Rollbalken wird gezogen */
-    bool pressed, dragging;             /* Maustaste auf einer Zeile gedrückt; Zeile wird gezogen */
+    press_t press;                      /* die Maustaste ist in der Liste gedrückt */
+    then_t then;
+    bool dragging;                      /* ... und bewegt: Markiertes oder der Rahmen wird gezogen */
+    bool drag_copy;                     /* mit Strg: Das Ziehen kopiert */
     int press_x, press_y, drag_x, drag_y;
+    int frame_y;                        /* wo der Rahmen beginnt, vom Anfang der ganzen Liste aus */
+    bool before[FS_MAX_FILES];          /* was vor dem Rahmen schon markiert war (mit Strg) */
 
     explorer_mode_t mode;
     int confirm;                        /* worum es bei der Rückfrage geht: CMD_PURGE, CMD_EMPTY */
     char input[FS_NAME_MAX];            /* neuer Name beim Umbenennen */
     int input_len, cursor;
-    int marked;                         /* so viele Bytes am Anfang ersetzt das nächste Zeichen */
+    int input_marked;                   /* so viele Bytes am Anfang ersetzt das nächste Zeichen */
 
     char message[200];
     bool warning;
 } explorer_t;
-
-/* Die Zwischenablage gilt für alle Dateifenster: der Pfad einer Datei oder eines Ordners. */
-static char clipboard[FS_PATH_MAX];
-static bool clipboard_cut;              /* ausgeschnitten: Einfügen verschiebt */
 
 static void draw(const explorer_t *e);
 
@@ -143,14 +161,139 @@ static void reveal(explorer_t *e)
     clamp_top(e);
 }
 
+/* --- Markieren ----------------------------------------------------------------------- */
+
+static void mark(explorer_t *e, int i, bool on)
+{
+    if (i < 0 || i >= e->count || e->marks[i] == on)
+        return;
+    e->marks[i] = on;
+    e->mark_count += on ? 1 : -1;
+}
+
+static void mark_none(explorer_t *e)
+{
+    memset(e->marks, 0, sizeof(e->marks));
+    e->mark_count = 0;
+}
+
+/* Nur diese Zeile (-1: gar nichts) */
+static void mark_only(explorer_t *e, int i)
+{
+    mark_none(e);
+    mark(e, i, true);
+    e->selected = e->anchor = i;
+}
+
+/* Alles vom Anker bis hierher */
+static void mark_to(explorer_t *e, int i)
+{
+    int from = e->anchor < 0 || e->anchor >= e->count ? i : e->anchor;
+    mark_none(e);
+    for (int k = from < i ? from : i; k <= (from < i ? i : from); k++)
+        mark(e, k, true);
+    e->anchor = from;
+    e->selected = i;
+}
+
+static void mark_all(explorer_t *e)
+{
+    for (int i = 0; i < e->count; i++)
+        mark(e, i, true);
+}
+
+/* Die erste markierte Zeile ab i, oder -1 */
+static int next_marked(const explorer_t *e, int i)
+{
+    while (i < e->count && !e->marks[i])
+        i++;
+    return i < e->count ? i : -1;
+}
+
 static void select_name(explorer_t *e, const char *name)
 {
-    e->selected = -1;
+    int found = -1;
     for (int i = 0; i < e->count; i++) {
         if (strcmp(e->items[i].name, name) == 0)
-            e->selected = i;
+            found = i;
     }
+    mark_only(e, found);
     reveal(e);
+}
+
+/*
+ * Markiert, was in diesen Pfaden (hinter jedem ein '\n') genannt ist und in
+ * der Liste steht; nur der Name zählt.
+ */
+static void mark_paths(explorer_t *e, const char *paths)
+{
+    mark_only(e, -1);
+    while (*paths) {
+        const char *name = paths, *end = paths;
+        for (; *end && *end != '\n'; end++) {
+            if (*end == '/')
+                name = end + 1;
+        }
+        size_t n = (size_t)(end - name);
+        for (int i = 0; i < e->count; i++) {
+            if (strlen(e->items[i].name) == n && memcmp(e->items[i].name, name, n) == 0)
+                mark(e, i, true);
+        }
+        paths = *end ? end + 1 : end;
+    }
+    e->selected = e->anchor = next_marked(e, 0);
+    reveal(e);
+}
+
+/*
+ * Die Pfade von allem, was markiert ist - so, wie es die Zwischenablage will.
+ * NULL, wenn nichts markiert ist oder der Speicher nicht reicht. Im Papierkorb
+ * sind es die Namen dort.
+ */
+static char *marked_paths(const explorer_t *e)
+{
+    char path[FS_PATH_MAX];
+    size_t size = 1, n = 0;
+    const char *folder = e->trash ? "" : e->folder;
+    for (int i = next_marked(e, 0); i >= 0; i = next_marked(e, i + 1))
+        size += strlen(folder) + strlen(e->items[i].name) + 2;
+    char *paths = e->mark_count > 0 ? kmalloc(size) : NULL;
+    if (!paths)
+        return NULL;
+    for (int i = next_marked(e, 0); i >= 0; i = next_marked(e, i + 1)) {
+        if (!fs_join(folder, e->items[i].name, path))
+            continue;
+        size_t length = strlen(path);
+        memcpy(paths + n, path, length);
+        n += length;
+        paths[n++] = '\n';
+    }
+    paths[n] = '\0';
+    return paths;
+}
+
+/* Holt den nächsten Pfad aus so einer Reihe; false: Es kommt keiner mehr. */
+static bool next_path(const char **paths, char *out)
+{
+    size_t n = 0;
+    const char *p = *paths;
+    if (!*p)
+        return false;
+    for (; *p && *p != '\n'; p++) {
+        if (n + 1 < FS_PATH_MAX)
+            out[n++] = *p;
+    }
+    out[n] = '\0';
+    *paths = *p ? p + 1 : p;
+    return true;
+}
+
+static int count_paths(const char *paths)
+{
+    int n = 0;
+    for (; *paths; paths++)
+        n += *paths == '\n';
+    return n;
 }
 
 static void set_title(const explorer_t *e)
@@ -160,13 +303,17 @@ static void set_title(const explorer_t *e)
     window_set_icon(e->window, e->trash ? ICON_TRASH : ICON_FOLDER);
 }
 
-/* Liest die Liste neu; markiert bleibt dieselbe Datei - ist sie weg, ihre Nachbarin. */
+/*
+ * Liest die Liste neu. Was markiert war, bleibt es; ist nichts davon mehr da,
+ * trifft es die Zeile, die nachgerückt ist.
+ */
 static void refresh(explorer_t *e)
 {
     char name[FS_NAME_MAX] = "";
-    int before = e->selected;
-    if (before >= 0 && before < e->count)
-        strlcpy(name, e->items[before].name, sizeof(name));
+    int before = next_marked(e, 0);
+    char *marked = marked_paths(e);
+    if (e->selected >= 0 && e->selected < e->count)
+        strlcpy(name, e->items[e->selected].name, sizeof(name));
 
     e->generation = fs_generation();
     if (!e->trash && !fs_is_folder(e->folder)) {
@@ -189,25 +336,33 @@ static void refresh(explorer_t *e)
 
     e->count = list_folder(e->trash ? "" : e->folder, e->trash, e->sort, e->descending,
                            e->items, FS_MAX_FILES);
-    select_name(e, name);
-    if (e->selected < 0 && before >= 0)
-        e->selected = before < e->count ? before : e->count - 1;
+    if (before >= 0)
+        mark_paths(e, marked ? marked : "");
+    else
+        mark_only(e, -1);
+    kfree(marked);
+    for (int i = 0; i < e->count; i++) {
+        if (*name && strcmp(e->items[i].name, name) == 0)
+            e->selected = i;
+    }
+    if (before >= 0 && e->mark_count == 0)
+        mark_only(e, before < e->count ? before : e->count - 1);
+    e->anchor = e->selected;
     e->hover = -1;
     reveal(e);
 }
 
+/* Das eine, was markiert ist; NULL bei nichts oder mehrerem */
 static const listed_t *current(const explorer_t *e)
 {
-    return e->selected >= 0 && e->selected < e->count ? &e->items[e->selected] : NULL;
+    return e->mark_count == 1 ? &e->items[next_marked(e, 0)] : NULL;
 }
 
-/* Der ganze Pfad dessen, was markiert ist (oder "") */
-static void current_path(const explorer_t *e, char *out)
+/* Der ganze Pfad einer Zeile */
+static bool path_of(const explorer_t *e, int i, char *out)
 {
-    const listed_t *item = current(e);
     out[0] = '\0';
-    if (item)
-        fs_join(e->trash ? "" : e->folder, item->name, out);
+    return i >= 0 && i < e->count && fs_join(e->trash ? "" : e->folder, e->items[i].name, out);
 }
 
 static void show_place(explorer_t *e, bool trash, const char *folder)
@@ -216,7 +371,7 @@ static void show_place(explorer_t *e, bool trash, const char *folder)
     strlcpy(path, folder, sizeof(path));        /* folder kann aus e selbst stammen */
     e->trash = trash;
     strlcpy(e->folder, path, sizeof(e->folder));
-    e->selected = -1;
+    mark_only(e, -1);
     e->top = 0;
     e->mode = MODE_LIST;
     say(e, false, "");
@@ -272,10 +427,16 @@ static bool possible(const explorer_t *e, int command)
     if (command == CMD_EMPTY)
         return e->trash_count > 0;
     if (command == CMD_PASTE)
-        return !e->trash && clipboard[0] != '\0';
+        return !e->trash && clipboard_has_files();
     if (command == CMD_UP)
         return !e->trash && *e->folder;
-    return current(e) != NULL;
+    if (command == CMD_ALL)
+        return e->count > 0;
+    /* Diese gelten einem Einzelnen, alles andere geht auch mit mehreren. */
+    if (command == CMD_RENAME || command == CMD_EDIT || command == CMD_OPEN_WINDOW ||
+        command == CMD_WALLPAPER)
+        return e->mark_count == 1;
+    return e->mark_count > 0;
 }
 
 static rect_t up_rect(void)
@@ -453,11 +614,10 @@ typedef enum { DROP_NONE, DROP_FOLDER, DROP_TRASH } drop_t;
 
 static drop_t drop_at(const explorer_t *e, int x, int y, char *folder, rect_t *where)
 {
-    char moved[FS_PATH_MAX], parent[FS_PATH_MAX];
+    char moved[FS_PATH_MAX];
     drop_t drop = DROP_NONE;
-    const listed_t *item = current(e);
 
-    if (!item)
+    if (e->mark_count == 0)
         return DROP_NONE;
     if (rect_contains(trash_rect(e), x, y)) {
         *where = trash_rect(e);
@@ -488,11 +648,13 @@ static drop_t drop_at(const explorer_t *e, int x, int y, char *folder, rect_t *w
         drop = DROP_FOLDER;
     }
     /* Dorthin, wo es schon liegt, und in sich selbst hinein geht nicht. */
-    current_path(e, moved);
-    fs_parent(moved, parent);
-    if (drop == DROP_FOLDER && (strcmp(folder, parent) == 0 || strcmp(folder, moved) == 0 ||
-                                (item->folder && fs_inside(folder, moved))))
-        drop = DROP_NONE;
+    if (drop == DROP_FOLDER && strcmp(folder, e->folder) == 0)
+        return DROP_NONE;
+    for (int i = next_marked(e, 0); i >= 0 && drop == DROP_FOLDER; i = next_marked(e, i + 1)) {
+        if (e->items[i].folder && path_of(e, i, moved) &&
+            (strcmp(folder, moved) == 0 || fs_inside(folder, moved)))
+            drop = DROP_NONE;
+    }
     return drop;
 }
 
@@ -612,9 +774,9 @@ static void draw_input(const explorer_t *e, surface_t *s)
     gfx_fill(s, r.x, r.y, r.w, r.h, C_BACKGROUND);
     gfx_frame(s, r.x, r.y, r.w, r.h, C_ACCENT);
     gfx_set_clip(s, rect_make(r.x + 1, r.y + 1, r.w - 2, r.h - 2));
-    if (e->marked > 0) {
+    if (e->input_marked > 0) {
         before[0] = '\0';
-        strlcpy(before, e->input, (size_t)e->marked + 1);
+        strlcpy(before, e->input, (size_t)e->input_marked + 1);
         gfx_fill(s, r.x + 4 - shift, r.y + 4, ui_text_width(before, false), r.h - 8, C_SELECTED);
     }
     ui_text(s, r.x + 4 - shift, r.y + (r.h - FONT_H) / 2, e->input, C_TEXT, false);
@@ -626,8 +788,7 @@ static void draw_input(const explorer_t *e, surface_t *s)
 static bool is_cut(const explorer_t *e, const listed_t *item)
 {
     char path[FS_PATH_MAX];
-    return clipboard_cut && !e->trash && fs_join(e->folder, item->name, path) &&
-           strcmp(path, clipboard) == 0;
+    return !e->trash && fs_join(e->folder, item->name, path) && clipboard_is_cut(path);
 }
 
 static void draw_list(const explorer_t *e, surface_t *s)
@@ -642,8 +803,11 @@ static void draw_list(const explorer_t *e, surface_t *s)
         char size[24], path[FS_PATH_MAX];
         if (r.y + r.h > l.y + l.h)
             break;
-        if (i == e->selected || i == e->hover)
-            gfx_fill(s, r.x + 4, r.y, r.w - 8, r.h, i == e->selected ? C_SELECTED : C_HOVER);
+        if (e->marks[i] || i == e->hover)
+            gfx_fill(s, r.x + 4, r.y, r.w - 8, r.h, e->marks[i] ? C_SELECTED : C_HOVER);
+        /* Wo die Pfeiltasten stehen, ist nur wichtig, wenn das nicht ohnehin zu sehen ist. */
+        if (i == e->selected && (e->mark_count != 1 || !e->marks[i]))
+            gfx_frame(s, r.x + 4, r.y, r.w - 8, r.h, C_FOCUS);
         icon_draw(s, r.x + 12, r.y + 4, 20, item->type->icon);
         if (!(e->mode == MODE_RENAME && i == e->selected))
             clipped(s, r.x + 40, y, column_x(e, SORT_TYPE) - r.x - 52, item->name,
@@ -691,9 +855,13 @@ static void draw_status(const explorer_t *e, surface_t *s)
     gfx_fill(s, 0, y, e->width, STATUS_H, C_PANEL);
     gfx_fill(s, 0, y, e->width, 1, C_LINE);
 
+    /* Sind mehrere markiert, geht es um sie, sonst um alle. */
     size_t total = 0;
-    int folders = 0, all = e->count;
-    for (int i = 0; i < all; i++) {
+    const bool marked = e->mark_count > 1;
+    int folders = 0, all = marked ? e->mark_count : e->count;
+    for (int i = 0; i < e->count; i++) {
+        if (marked && !e->marks[i])
+            continue;
         folders += e->items[i].folder;
         total += e->items[i].folder ? 0 : e->items[i].size;
     }
@@ -701,10 +869,13 @@ static void draw_status(const explorer_t *e, surface_t *s)
     if (e->message[0]) {
         strlcpy(text, e->message, sizeof(text));
     } else {
-        int n = 0, unseen = fs_unseen(e->trash ? "" : e->folder, e->trash);
+        int n = 0, unseen = marked ? 0 : fs_unseen(e->trash ? "" : e->folder, e->trash);
         text[0] = '\0';
+        if (marked)
+            n = ksnprintf(text, sizeof(text), "%d von %d markiert: ", all, e->count);
         if (folders)
-            n = ksnprintf(text, sizeof(text), "%d Ordner%s", folders, folders < all ? ", " : "");
+            n += ksnprintf(text + n, sizeof(text) - (size_t)n, "%d Ordner%s", folders,
+                           folders < all ? ", " : "");
         if (folders < all || !all)
             n += ksnprintf(text + n, sizeof(text) - (size_t)n, "%d %s, %s", all - folders,
                            all - folders == 1 ? "Datei" : "Dateien", size);
@@ -727,8 +898,14 @@ static void draw_confirm(const explorer_t *e, surface_t *s)
     rect_t c = confirm_rect(e);
     char text[FS_NAME_MAX + 80];
     const listed_t *item = current(e);
+    bool folders = false;
+    for (int i = next_marked(e, 0); i >= 0; i = next_marked(e, i + 1))
+        folders = folders || e->items[i].folder;
     if (e->confirm == CMD_EMPTY)
         strlcpy(text, "Alles im Papierkorb endgültig löschen?", sizeof(text));
+    else if (e->mark_count > 1)
+        ksnprintf(text, sizeof(text), "%d Einträge%s endgültig löschen?", e->mark_count,
+                  folders ? " mit allem in den Ordnern" : "");
     else
         ksnprintf(text, sizeof(text), item && item->folder
                       ? "\"%s\" mit allem darin endgültig löschen?" : "\"%s\" endgültig löschen?",
@@ -745,22 +922,46 @@ static void draw_confirm(const explorer_t *e, surface_t *s)
 /* Was gerade gezogen wird, hängt am Zeiger; das Ziel darunter ist umrandet. */
 static void draw_drag(const explorer_t *e, surface_t *s)
 {
-    char folder[FS_PATH_MAX];
+    char folder[FS_PATH_MAX], label[FS_NAME_MAX + 16];
     rect_t where;
-    const listed_t *item = current(e);
-    if (!item)
+    int first = next_marked(e, 0);
+    if (first < 0)
         return;
+    const listed_t *item = &e->items[first];
+    if (e->mark_count == 1)
+        ksnprintf(label, sizeof(label), "%s%s", e->drag_copy ? "Kopie: " : "", item->name);
+    else
+        ksnprintf(label, sizeof(label), "%d %s", e->mark_count,
+                  e->drag_copy ? "Kopien" : "Einträge");
     if (drop_at(e, e->drag_x, e->drag_y, folder, &where) != DROP_NONE) {
         gfx_frame(s, where.x, where.y, where.w, where.h, C_ACCENT);
         gfx_frame(s, where.x + 1, where.y + 1, where.w - 2, where.h - 2, C_ACCENT);
     }
-    int width = ui_text_width(item->name, false) + 42;
+    int width = ui_text_width(label, false) + 42;
     width = width > 260 ? 260 : width;
     rect_t r = rect_make(e->drag_x + 12, e->drag_y + 8, width, 28);
+    if (e->mark_count > 1) {            /* ein Blatt dahinter: mehrere */
+        gfx_fill(s, r.x + 4, r.y + 4, r.w, r.h, C_SELECTED);
+        gfx_frame(s, r.x + 4, r.y + 4, r.w, r.h, C_ACCENT);
+    }
     gfx_fill_alpha(s, r.x, r.y, r.w, r.h, C_SELECTED, 220);
     gfx_frame(s, r.x, r.y, r.w, r.h, C_ACCENT);
     icon_draw(s, r.x + 6, r.y + 4, 20, item->type->icon);
-    clipped(s, r.x + 32, r.y + (r.h - FONT_H) / 2, r.w - 38, item->name, C_TEXT);
+    clipped(s, r.x + 32, r.y + (r.h - FONT_H) / 2, r.w - 38, label, C_TEXT);
+}
+
+/* Der Rahmen, mit dem markiert wird; was davon weggerollt ist, bleibt unsichtbar. */
+static void draw_frame(const explorer_t *e, surface_t *s)
+{
+    rect_t l = list_rect(e);
+    int y0 = l.y + e->frame_y - e->top * ROW_H, x0 = e->press_x;
+    int x1 = e->drag_x, y1 = e->drag_y;
+    rect_t r = rect_make(x0 < x1 ? x0 : x1, y0 < y1 ? y0 : y1, (x0 < x1 ? x1 - x0 : x0 - x1) + 1,
+                         (y0 < y1 ? y1 - y0 : y0 - y1) + 1);
+    gfx_set_clip(s, l);
+    gfx_fill_alpha(s, r.x, r.y, r.w, r.h, C_ACCENT, 40);
+    gfx_frame(s, r.x, r.y, r.w, r.h, C_ACCENT);
+    gfx_reset_clip(s);
 }
 
 static void draw(const explorer_t *e)
@@ -772,8 +973,10 @@ static void draw(const explorer_t *e)
     draw_header(e, s);
     draw_list(e, s);
     draw_status(e, s);
-    if (e->dragging)
+    if (e->dragging && e->press == PRESS_DRAG)
         draw_drag(e, s);
+    else if (e->dragging)
+        draw_frame(e, s);
     if (e->mode == MODE_CONFIRM)
         draw_confirm(e, s);
     window_invalidate(e->window, 0, 0, e->width, e->height);
@@ -789,14 +992,15 @@ static void start_rename(explorer_t *e)
     strlcpy(e->input, item->name, sizeof(e->input));
     e->input_len = (int)strlen(e->input);
     /* Markiert ist der Name ohne Endung: Lostippen ersetzt ihn. */
-    e->marked = e->input_len;
+    e->input_marked = e->input_len;
     for (int i = e->input_len - 1; i > 0 && !item->folder; i--) {
         if (e->input[i] == '.') {
-            e->marked = i;
+            e->input_marked = i;
             break;
         }
     }
-    e->cursor = e->marked;
+    e->cursor = e->input_marked;
+    e->selected = next_marked(e, 0);
     e->mode = MODE_RENAME;
     reveal(e);
     say(e, false, "Neuen Namen tippen, dann Enter   (Esc: abbrechen)");
@@ -814,14 +1018,14 @@ static bool finish_rename(explorer_t *e)
         e->input[--e->input_len] = '\0';
     while (e->input[0] == ' ')
         memmove(e->input, e->input + 1, (size_t)e->input_len--);
-    e->marked = 0;
+    e->input_marked = 0;
     e->cursor = e->cursor > e->input_len ? e->input_len : e->cursor;
     if (!item || strcmp(item->name, e->input) == 0) {
         e->mode = MODE_LIST;
         say(e, false, "");
         return true;
     }
-    current_path(e, from);
+    path_of(e, e->selected, from);
     bool slash = false;                 /* er wäre ein Pfad und kein Name */
     for (const char *p = e->input; *p; p++)
         slash = slash || *p == '/';
@@ -854,6 +1058,41 @@ static void cut(explorer_t *e, int from, int to)
     e->cursor = from;
 }
 
+/* Fügt etwas an der Schreibmarke ein, sofern es noch hineinpasst. */
+static void insert(explorer_t *e, const char *bytes, int n)
+{
+    if (e->input_marked > 0)
+        cut(e, 0, e->input_marked);
+    if (e->input_len + n < (int)sizeof(e->input)) {
+        memmove(e->input + e->cursor + n, e->input + e->cursor,
+                (size_t)(e->input_len - e->cursor) + 1);
+        memcpy(e->input + e->cursor, bytes, (size_t)n);
+        e->input_len += n;
+        e->cursor += n;
+    }
+}
+
+/* Strg+A, C, V und X im Namen; Kopieren nimmt das Markierte oder den ganzen Namen. */
+static void rename_clipboard(explorer_t *e, int key)
+{
+    char text[FS_NAME_MAX];
+    if (key == 1) {
+        e->input_marked = e->cursor = e->input_len;
+    } else if (key == 3 || key == 24) {
+        int n = e->input_marked > 0 ? e->input_marked : e->input_len;
+        if (n > 0 && clipboard_set_text(e->input, (size_t)n) && key == 24) {
+            cut(e, 0, n);
+            e->input_marked = 0;
+        }
+    } else if (key == 22) {
+        size_t n = clipboard_line(text, sizeof(text));
+        if (n > 0) {
+            insert(e, text, (int)n);
+            e->input_marked = 0;
+        }
+    }
+}
+
 static void rename_key(explorer_t *e, int key, int mods)
 {
     if (key == '\n') {
@@ -866,6 +1105,11 @@ static void rename_key(explorer_t *e, int key, int mods)
         return;
     }
 
+    if ((mods & MOD_CTRL) && key < ' ' && key != '\b') {
+        rename_clipboard(e, key);
+        return;
+    }
+
     int left = e->cursor, right = e->cursor;    /* Nachbarn der Schreibmarke */
     if (left > 0)
         do left--; while (left > 0 && continuation(e->input[left]));
@@ -873,16 +1117,16 @@ static void rename_key(explorer_t *e, int key, int mods)
         do right++; while (continuation(e->input[right]));
 
     if (key == '\b' || key == KEY_DELETE) {
-        if (e->marked > 0)
-            cut(e, 0, e->marked);
+        if (e->input_marked > 0)
+            cut(e, 0, e->input_marked);
         else if (key == '\b')
             cut(e, left, e->cursor);
         else
             cut(e, e->cursor, right);
     } else if (key == KEY_LEFT) {
-        e->cursor = e->marked > 0 ? 0 : left;
+        e->cursor = e->input_marked > 0 ? 0 : left;
     } else if (key == KEY_RIGHT) {
-        e->cursor = e->marked > 0 ? e->marked : right;
+        e->cursor = e->input_marked > 0 ? e->input_marked : right;
     } else if (key == KEY_HOME) {
         e->cursor = 0;
     } else if (key == KEY_END) {
@@ -896,67 +1140,71 @@ static void rename_key(explorer_t *e, int key, int mods)
             bytes[n++] = (char)(0xC0 | (key >> 6));
             bytes[n++] = (char)(0x80 | (key & 0x3F));
         }
-        if (e->marked > 0)
-            cut(e, 0, e->marked);
-        if (e->input_len + n < (int)sizeof(e->input)) {
-            memmove(e->input + e->cursor + n, e->input + e->cursor,
-                    (size_t)(e->input_len - e->cursor) + 1);
-            memcpy(e->input + e->cursor, bytes, (size_t)n);
-            e->input_len += n;
-            e->cursor += n;
-        }
+        insert(e, bytes, n);
     } else {
         return;
     }
-    e->marked = 0;
+    e->input_marked = 0;
 }
 
 /* --- Befehle ----------------------------------------------------------------------------- */
 
-static void open_item(explorer_t *e, bool in_editor)
+/* Womit öffnet sich diese Datei? NULL: gar nicht, dann steht in der Statuszeile, warum. */
+static const char *program_for(explorer_t *e, const listed_t *item, const char *path)
 {
+    if (item->type->app)
+        return item->type->app;
+    /* Unbekannte Endung: Sieht der Inhalt nach Text aus, nimmt ihn der Editor. */
+    char *data;
+    size_t size;
+    bool text = true;
+    int err = fs_read(path, &data, &size);
+    if (err != FS_OK) {
+        say_error(e, "Öffnen geht nicht", err);
+        return NULL;
+    }
+    for (size_t i = 0; i < size && i < 4096; i++)
+        text = text && data[i] != '\0';
+    kfree(data);
+    if (!text)
+        say(e, true, "Für diese Art von Datei gibt es kein Programm.");
+    return text ? "editor" : NULL;
+}
+
+/* Ein einzelner Ordner öffnet sich in diesem Fenster, mehrere jeder in einem eigenen. */
+static void open_marked(explorer_t *e, bool in_editor)
+{
+    char path[FS_PATH_MAX], place[FS_PATH_MAX + 8];
     const listed_t *item = current(e);
-    char path[FS_PATH_MAX];
-    if (!item)
-        return;
     if (e->trash) {
         say(e, false, "Im Papierkorb lässt sich nichts öffnen - erst zurückholen.");
         return;
     }
-    current_path(e, path);
-    if (item->folder) {
+    if (item && item->folder) {
+        path_of(e, next_marked(e, 0), path);
         show_place(e, false, path);
         return;
     }
-    const char *app = in_editor ? "editor" : item->type->app;
-    if (!app) {
-        /* Unbekannte Endung: Sieht der Inhalt nach Text aus, nimmt ihn der Editor. */
-        char *data;
-        size_t size;
-        int err = fs_read(path, &data, &size);
-        if (err != FS_OK) {
-            say_error(e, "Öffnen geht nicht", err);
-            return;
-        }
-        app = "editor";
-        for (size_t i = 0; i < size && i < 4096; i++) {
-            if (data[i] == '\0')
-                app = NULL;
-        }
-        kfree(data);
-        if (!app) {
-            say(e, true, "Für diese Art von Datei gibt es kein Programm.");
-            return;
-        }
+    if (e->mark_count > OPEN_MAX) {
+        ksnprintf(place, sizeof(place), "Auf einmal öffnen sich höchstens %d.", OPEN_MAX);
+        say(e, true, place);
+        return;
     }
-    if (!gui_launch_with(app, path))
-        say(e, true, "Das Programm ließ sich nicht starten.");
+    for (int i = next_marked(e, 0); i >= 0; i = next_marked(e, i + 1)) {
+        const char *app = "dateien";
+        path_of(e, i, path);
+        ksnprintf(place, sizeof(place), "%s%s", e->items[i].folder ? "ordner:" : "", path);
+        if (!e->items[i].folder)
+            app = in_editor ? "editor" : program_for(e, &e->items[i], path);
+        if (app && !gui_launch_with(app, place))
+            say(e, true, "Das Programm ließ sich nicht starten.");
+    }
 }
 
 static void open_window(explorer_t *e)
 {
     char place[FS_PATH_MAX + 8] = "ordner:";
-    current_path(e, place + 7);
+    path_of(e, next_marked(e, 0), place + 7);
     if (!gui_launch_with("dateien", place))
         say(e, true, "Das Fenster ließ sich nicht öffnen.");
 }
@@ -979,82 +1227,226 @@ static void create(explorer_t *e, bool folder)
 }
 
 /*
- * Kopiert oder verschiebt etwas in einen Ordner. Gibt es den Namen dort schon,
- * bekommt das Neue einen anderen; überschrieben wird nie etwas.
+ * Was bei einem Befehl für mehrere Dinge herauskam. Geht eines nicht, geht es
+ * mit dem nächsten weiter; am Ende steht in der Statuszeile, was war.
  */
-static bool transfer(explorer_t *e, const char *from, const char *folder, bool move)
+typedef struct {
+    int total, done, failed;
+    int error;                          /* der erste Fehler ... */
+    char where[FS_NAME_MAX];            /* ... und woran er lag */
+} outcome_t;
+
+/* Zeigt vor jedem Schritt, wie weit es ist - bei vielen Dateien dauert es. */
+static void say_step(explorer_t *e, const outcome_t *o, const char *what)
 {
-    char wanted[FS_PATH_MAX], path[FS_PATH_MAX], text[200];
-    int err = FS_ERR_LONG;
-    say_busy(e, move ? "Wird verschoben ..." : "Wird kopiert ...");
-    if (!fs_find(from))
-        err = FS_ERR_NOT_FOUND;
-    else if (fs_join(folder, fs_base_name(from), wanted) &&
-             fs_unique_path(wanted, fs_is_folder(from), path))
-        err = move ? fs_move(from, path) : fs_copy(from, path);
-    if (err != FS_OK) {
-        say_error(e, move ? "Verschieben geht nicht" : "Kopieren geht nicht", err);
-        refresh(e);
-        return false;
+    char text[80];
+    if (o->total == 1)
+        ksnprintf(text, sizeof(text), "%s ...", what);
+    else
+        ksnprintf(text, sizeof(text), "%s ... %d von %d", what, o->done + o->failed + 1, o->total);
+    say_busy(e, text);
+}
+
+static void count_step(outcome_t *o, int error, const char *path)
+{
+    if (error == FS_OK) {
+        o->done++;
+        return;
+    }
+    if (o->failed++ == 0) {
+        o->error = error;
+        strlcpy(o->where, fs_base_name(path), sizeof(o->where));
+    }
+}
+
+/* Meldet Fehler; true: Es gab keine, und die Erfolgsmeldung ist noch zu machen. */
+static bool all_done(explorer_t *e, const outcome_t *o, const char *what)
+{
+    char text[200];
+    if (o->failed == 0)
+        return true;
+    if (o->total == 1) {
+        say_error(e, what, o->error);
+    } else {
+        ksnprintf(text, sizeof(text), "%s bei %d von %d - %s: %s", what, o->failed, o->total,
+                  o->where, fs_error_text(o->error));
+        say(e, true, text);
+    }
+    return false;
+}
+
+/*
+ * Kopiert oder verschiebt diese Pfade (hinter jedem ein '\n') in einen Ordner.
+ * Gibt es einen Namen dort schon, bekommt das Neue einen anderen; überschrieben
+ * wird nie etwas. Liefert, was sich nicht verschieben ließ (kfree), sonst NULL.
+ */
+static char *transfer(explorer_t *e, const char *paths, const char *folder, bool move)
+{
+    char from[FS_PATH_MAX], wanted[FS_PATH_MAX], path[FS_PATH_MAX], text[FS_PATH_MAX + 80];
+    outcome_t o = { .total = count_paths(paths) };
+    /* Der Platz reicht: Ein neuer Pfad ist höchstens so lang wie der längste erlaubte. */
+    char *fresh = kmalloc((size_t)o.total * FS_PATH_MAX + 1);
+    char *left = kmalloc(strlen(paths) + 1);
+    size_t fresh_len = 0, left_len = 0;
+
+    while (next_path(&paths, from)) {
+        int err = FS_ERR_LONG;
+        say_step(e, &o, move ? "Wird verschoben" : "Wird kopiert");
+        if (!fs_find(from))
+            err = FS_ERR_NOT_FOUND;
+        else if (fs_join(folder, fs_base_name(from), wanted) &&
+                 fs_unique_path(wanted, fs_is_folder(from), path))
+            err = move ? fs_move(from, path) : fs_copy(from, path);
+        count_step(&o, err, from);
+        char *list = err == FS_OK ? fresh : left;
+        size_t *len = err == FS_OK ? &fresh_len : &left_len;
+        if (list)
+            *len += (size_t)ksnprintf(list + *len, FS_PATH_MAX + 1, "%s\n",
+                                      err == FS_OK ? path : from);
     }
     refresh(e);
-    if (strcmp(folder, e->folder) == 0 && !e->trash)
-        select_name(e, fs_base_name(path));
-    if (move)
-        ksnprintf(text, sizeof(text), "%s liegt jetzt in: %s", fs_base_name(path),
-                  *folder ? folder : "Eigene Dateien");
+    if (fresh && fresh_len > 0 && !e->trash && strcmp(folder, e->folder) == 0) {
+        fresh[fresh_len] = '\0';
+        mark_paths(e, fresh);
+    }
+    kfree(fresh);
+    if (all_done(e, &o, move ? "Verschieben geht nicht" : "Kopieren geht nicht")) {
+        const char *place = *folder ? folder : "Eigene Dateien";
+        if (o.total > 1 && !move && strcmp(folder, e->folder) == 0)
+            ksnprintf(text, sizeof(text), "%d Kopien angelegt", o.total);
+        else if (o.total > 1)
+            ksnprintf(text, sizeof(text), move ? "%d Einträge liegen jetzt in: %s"
+                                               : "%d Einträge kopiert nach: %s", o.total, place);
+        else if (move)
+            ksnprintf(text, sizeof(text), "%s liegt jetzt in: %s", fs_base_name(path), place);
+        else
+            ksnprintf(text, sizeof(text), "Kopie angelegt: %s", fs_base_name(path));
+        say(e, false, text);
+    }
+    if (left && left_len == 0) {
+        kfree(left);
+        left = NULL;
+    }
+    return left;
+}
+
+/* Kopiert oder verschiebt, was markiert ist. */
+static void transfer_marked(explorer_t *e, const char *folder, bool move)
+{
+    char *paths = marked_paths(e);
+    if (paths)
+        kfree(transfer(e, paths, folder, move));
     else
-        ksnprintf(text, sizeof(text), "Kopie angelegt: %s", fs_base_name(path));
-    say(e, false, text);
-    return true;
+        say(e, true, "Dafür reicht der Speicher nicht.");
+    kfree(paths);
 }
 
 static void paste(explorer_t *e)
 {
-    char from[FS_PATH_MAX], parent[FS_PATH_MAX];
-    strlcpy(from, clipboard, sizeof(from));
-    fs_parent(from, parent);
-    if (clipboard_cut && strcmp(parent, e->folder) == 0) {
-        clipboard_cut = false;          /* liegt schon hier: Ausschneiden aufheben */
-        clipboard[0] = '\0';
+    char parent[FS_PATH_MAX], first[FS_PATH_MAX];
+    bool move;
+    char *paths = clipboard_files(&move);
+    const char *p = paths;
+    if (!paths || !next_path(&p, first)) {
+        kfree(paths);
         return;
     }
-    if (transfer(e, from, e->folder, clipboard_cut) && clipboard_cut) {
-        clipboard_cut = false;
-        clipboard[0] = '\0';
+    fs_parent(first, parent);           /* (alle kommen aus demselben Ordner) */
+    if (!move) {
+        kfree(transfer(e, paths, e->folder, false));
+    } else if (strcmp(parent, e->folder) == 0) {
+        clipboard_clear();              /* liegt schon hier: Ausschneiden aufheben */
+    } else {
+        uint32_t before = clipboard_generation();
+        char *left = transfer(e, paths, e->folder, true);
+        /* Was sich nicht verschieben ließ, bleibt ausgeschnitten. */
+        if (clipboard_generation() == before) {
+            if (!left || !clipboard_set_files(left, strlen(left), true))
+                clipboard_clear();
+        }
+        kfree(left);
     }
+    kfree(paths);
 }
 
-static void trash_item(explorer_t *e)
+/*
+ * Ein Befehl für alles, was markiert ist: in den Papierkorb, endgültig löschen
+ * oder zurückholen. moved (oder NULL) nimmt auf, wo Zurückgeholtes jetzt liegt.
+ */
+static outcome_t for_marked(explorer_t *e, int command, const char *what, char *moved)
 {
-    char path[FS_PATH_MAX], text[200];
-    current_path(e, path);
-    ksnprintf(text, sizeof(text), "Im Papierkorb: %s", fs_base_name(path));
-    int err = fs_trash(path);
-    if (err == FS_OK)
-        say(e, false, text);
+    char path[FS_PATH_MAX], now[FS_PATH_MAX];
+    outcome_t o = { .total = e->mark_count };
+    char *paths = marked_paths(e);
+    const char *p = paths;
+    size_t len = 0;
+    if (!paths) {
+        o.failed = o.total;
+        o.error = FS_ERR_MEMORY;
+        return o;
+    }
+    while (next_path(&p, path)) {
+        say_step(e, &o, what);
+        now[0] = '\0';
+        int err = command == CMD_TRASH   ? fs_trash(path)
+                  : command == CMD_RESTORE ? fs_restore(path, now)
+                  : e->trash               ? fs_purge(path) : fs_remove_all(path);
+        count_step(&o, err, path);
+        if (moved && err == FS_OK)
+            len += (size_t)ksnprintf(moved + len, FS_PATH_MAX + 1, "%s\n", now);
+    }
+    kfree(paths);
+    refresh(e);
+    return o;
+}
+
+static void trash_marked(explorer_t *e)
+{
+    char text[200];
+    const listed_t *item = current(e);
+    if (item)
+        ksnprintf(text, sizeof(text), "Im Papierkorb: %s", item->name);
     else
-        say_error(e, "Löschen geht nicht", err);
-    refresh(e);
+        ksnprintf(text, sizeof(text), "Im Papierkorb: %d Einträge", e->mark_count);
+    outcome_t o = for_marked(e, CMD_TRASH, "Kommt in den Papierkorb", NULL);
+    if (all_done(e, &o, "Löschen geht nicht"))
+        say(e, false, text);
 }
 
-static void restore_item(explorer_t *e, const char *folder)
+/* folder: auf einen bestimmten Ordner gezogen; NULL: dorthin, wo es herkam */
+static void restore_marked(explorer_t *e, const char *folder)
 {
-    char path[FS_PATH_MAX], parent[FS_PATH_MAX], text[FS_PATH_MAX + 40];
-    int err = fs_restore(current(e)->name, path);
-    if (err != FS_OK) {
-        say_error(e, "Zurückholen geht nicht", err);
-        refresh(e);
+    char parent[FS_PATH_MAX], path[FS_PATH_MAX], text[FS_PATH_MAX + 40];
+    char *moved = kmalloc((size_t)e->mark_count * FS_PATH_MAX + 1);
+    if (!moved) {
+        say(e, true, "Dafür reicht der Speicher nicht.");
         return;
     }
-    fs_parent(path, parent);
-    if (folder && strcmp(folder, parent) != 0) {
-        transfer(e, path, folder, true);        /* auf einen bestimmten Ordner gezogen */
-        return;
+    moved[0] = '\0';
+    outcome_t o = for_marked(e, CMD_RESTORE, "Wird zurückgeholt", moved);
+    if (all_done(e, &o, "Zurückholen geht nicht")) {
+        const char *p = moved;
+        next_path(&p, path);
+        if (o.total == 1)
+            ksnprintf(text, sizeof(text), "Zurückgeholt: %s", path);
+        else
+            ksnprintf(text, sizeof(text), "Zurückgeholt: %d Einträge", o.total);
+        say(e, false, text);
     }
-    ksnprintf(text, sizeof(text), "Zurückgeholt: %s", path);
-    say(e, false, text);
-    refresh(e);
+    if (folder && o.done > 0) {
+        /* Was ohnehin von dort kam, liegt schon richtig. */
+        char *out = moved;
+        const char *p = moved;
+        while (next_path(&p, path)) {
+            fs_parent(path, parent);
+            if (strcmp(folder, parent) != 0)
+                out += ksnprintf(out, FS_PATH_MAX + 1, "%s\n", path);
+        }
+        *out = '\0';
+        if (*moved && o.failed == 0)
+            kfree(transfer(e, moved, folder, true));
+    }
+    kfree(moved);
 }
 
 static void ask(explorer_t *e, int command)
@@ -1076,39 +1468,57 @@ static void confirmed(explorer_t *e)
             ksnprintf(text, sizeof(text), "%d %s sich nicht löschen: darin liegt etwas, das HelloOS "
                       "nicht anzeigen kann", left, left == 1 ? "lässt" : "lassen");
         say(e, left > 0, left ? text : "Der Papierkorb ist geleert.");
-    } else if (current(e)) {
-        char path[FS_PATH_MAX];
-        current_path(e, path);
-        say_busy(e, "Wird gelöscht ...");
-        int err = e->trash ? fs_purge(path) : fs_remove_all(path);
-        if (err != FS_OK)
-            say_error(e, "Löschen geht nicht", err);
-        else
-            say(e, false, "Endgültig gelöscht.");
+        refresh(e);
+    } else if (e->mark_count > 0) {
+        const bool several = e->mark_count > 1;
+        ksnprintf(text, sizeof(text), "Endgültig gelöscht: %d Einträge.", e->mark_count);
+        outcome_t o = for_marked(e, CMD_PURGE, "Wird gelöscht", NULL);
+        if (all_done(e, &o, "Löschen geht nicht"))
+            say(e, false, several ? text : "Endgültig gelöscht.");
     }
-    refresh(e);
+}
+
+/* Legt die Pfade des Markierten in die Zwischenablage. */
+static void copy_marked(explorer_t *e, bool cut_out)
+{
+    char text[200], *paths = marked_paths(e);
+    const listed_t *item = current(e);
+    const char *what = cut_out ? "Ausgeschnitten" : "Kopiert";
+    if (!paths || !clipboard_set_files(paths, strlen(paths), cut_out)) {
+        say(e, true, "Dafür reicht der Speicher nicht.");
+    } else {
+        if (item)
+            ksnprintf(text, sizeof(text), "%s: %s   (Strg+V fügt es ein)", what, item->name);
+        else
+            ksnprintf(text, sizeof(text), "%s: %d Einträge   (Strg+V fügt sie ein)", what,
+                      e->mark_count);
+        say(e, false, text);
+    }
+    kfree(paths);
 }
 
 static void run(explorer_t *e, int command)
 {
-    char text[200], path[FS_PATH_MAX];
+    char path[FS_PATH_MAX];
     if (!finish_rename(e))
         return;
     say(e, false, "");
-    if (!possible(e, command))
+    if (!possible(e, command)) {
+        if (command == CMD_RENAME && e->mark_count > 1 && !e->trash)
+            say(e, true, "Umbenennen lässt sich immer nur eines auf einmal.");
         return;
-    const listed_t *item = current(e);
-    current_path(e, path);
+    }
 
     switch (command) {
     case CMD_OPEN:
     case CMD_EDIT:
-        open_item(e, command == CMD_EDIT);
+        open_marked(e, command == CMD_EDIT);
         break;
     case CMD_OPEN_WINDOW:
         open_window(e);
         break;
     case CMD_WALLPAPER:
+        path_of(e, next_marked(e, 0), path);
         settings_use_picture(path);
         say(e, false, "Das Bild ist jetzt der Hintergrund des Desktops.");
         break;
@@ -1124,26 +1534,21 @@ static void run(explorer_t *e, int command)
         break;
     case CMD_CUT:
     case CMD_COPY:
-        if (e->trash)
-            break;
-        strlcpy(clipboard, path, sizeof(clipboard));
-        clipboard_cut = command == CMD_CUT;
-        ksnprintf(text, sizeof(text), "%s: %s   (Strg+V fügt es ein)",
-                  clipboard_cut ? "Ausgeschnitten" : "Kopiert", item->name);
-        say(e, false, text);
+        if (!e->trash)
+            copy_marked(e, command == CMD_CUT);
         break;
     case CMD_PASTE:
         paste(e);
         break;
     case CMD_DUPLICATE:
         if (!e->trash)
-            transfer(e, path, e->folder, false);
+            transfer_marked(e, e->folder, false);
         break;
     case CMD_TRASH:
         if (e->trash)
             ask(e, CMD_PURGE);
         else
-            trash_item(e);
+            trash_marked(e);
         break;
     case CMD_PURGE:
     case CMD_EMPTY:
@@ -1151,18 +1556,28 @@ static void run(explorer_t *e, int command)
         break;
     case CMD_RESTORE:
         if (e->trash)
-            restore_item(e, NULL);
+            restore_marked(e, NULL);
+        break;
+    case CMD_ALL:
+        mark_all(e);
         break;
     }
 }
 
 /* --- Eingaben ------------------------------------------------------------------------------- */
 
-static void move_selection(explorer_t *e, int to)
+/* Mit Umschalt wächst die Markierung bis dorthin, mit Strg bleibt sie, wie sie ist. */
+static void move_selection(explorer_t *e, int to, int mods)
 {
     if (e->count == 0)
         return;
-    e->selected = to < 0 ? 0 : to >= e->count ? e->count - 1 : to;
+    to = to < 0 ? 0 : to >= e->count ? e->count - 1 : to;
+    if (mods & MOD_SHIFT)
+        mark_to(e, to);
+    else if (mods & MOD_CTRL)
+        e->selected = e->anchor = to;
+    else
+        mark_only(e, to);
     reveal(e);
 }
 
@@ -1174,7 +1589,7 @@ static void jump_to(explorer_t *e, int key)
         int i = (e->selected + n + e->count) % e->count;
         char c = e->items[i].name[0];
         if ((c >= 'A' && c <= 'Z' ? c + 32 : c) == want) {
-            move_selection(e, i);
+            move_selection(e, i, 0);
             return;
         }
     }
@@ -1184,8 +1599,12 @@ static void list_key(explorer_t *e, int key, int mods)
 {
     int page = list_rows(e) - 1;
     say(e, false, "");
-    if (mods & MOD_CTRL) {
-        if (key == 'N')                 /* Strg+Umschalt+N */
+    if ((mods & MOD_CTRL) && key < KEY_UP) {
+        if (key == 1)                   /* Strg+A */
+            run(e, CMD_ALL);
+        else if (key == ' ' && e->selected >= 0)
+            mark(e, e->selected, !e->marks[e->selected]);
+        else if (key == 'N')            /* Strg+Umschalt+N */
             run(e, CMD_NEW_FOLDER);
         else if (key == 24)             /* Strg+X */
             run(e, CMD_CUT);
@@ -1203,12 +1622,13 @@ static void list_key(explorer_t *e, int key, int mods)
     }
     switch (key) {
     case '\b':          run(e, CMD_UP); break;
-    case KEY_UP:        move_selection(e, e->selected - 1); break;
-    case KEY_DOWN:      move_selection(e, e->selected + 1); break;
-    case KEY_PAGE_UP:   move_selection(e, e->selected - page); break;
-    case KEY_PAGE_DOWN: move_selection(e, e->selected + page); break;
-    case KEY_HOME:      move_selection(e, 0); break;
-    case KEY_END:       move_selection(e, e->count - 1); break;
+    case KEY_UP:        move_selection(e, e->selected - 1, mods); break;
+    case KEY_DOWN:      move_selection(e, e->selected + 1, mods); break;
+    case KEY_PAGE_UP:   move_selection(e, e->selected - page, mods); break;
+    case KEY_PAGE_DOWN: move_selection(e, e->selected + page, mods); break;
+    case KEY_HOME:      move_selection(e, 0, mods); break;
+    case KEY_END:       move_selection(e, e->count - 1, mods); break;
+    case 27:            mark_none(e); break;
     case '\n':          run(e, e->trash ? CMD_RESTORE : CMD_OPEN); break;
     case '\t':          show_place(e, !e->trash, ""); break;
     case KEY_F1 + 1:    run(e, CMD_RENAME); break;
@@ -1236,6 +1656,64 @@ static void scroll_to(explorer_t *e, int y)
     clamp_top(e);
 }
 
+/* Die Maustaste in der Liste: markieren, öffnen - oder der Anfang vom Ziehen */
+static void press_row(explorer_t *e, const event_t *ev)
+{
+    rect_t l = list_rect(e);
+    const int i = row_at(e, ev->x, ev->y);
+    const bool ctrl = ev->mods & MOD_CTRL, extend = ev->mods & MOD_SHIFT;
+    const bool was = i >= 0 && e->marks[i];
+    e->then = THEN_NOTHING;
+
+    if (was && e->mark_count == 1 && ev->clicks == 2 && !ctrl && !extend) {
+        run(e, e->trash ? CMD_RESTORE : CMD_OPEN);
+        return;
+    }
+    /*
+     * An einem Namen und an allem, was schon markiert ist, lässt sich ziehen;
+     * daneben und unterhalb der letzten Zeile beginnt ein Rahmen.
+     */
+    e->press = was || (i >= 0 && ev->x < column_x(e, SORT_TYPE) - 12) ? PRESS_DRAG : PRESS_FRAME;
+    e->press_x = e->drag_x = ev->x;
+    e->press_y = e->drag_y = ev->y;
+    e->frame_y = ev->y - l.y + e->top * ROW_H;
+
+    if (i < 0) {
+        if (!ctrl && !extend)
+            mark_only(e, -1);
+    } else if (extend) {
+        mark_to(e, i);
+    } else if (was) {
+        /* Erst das Loslassen entscheidet: Vielleicht wird alles Markierte gezogen. */
+        e->then = ctrl ? THEN_UNMARK : e->mark_count > 1 ? THEN_ONLY_THIS : THEN_NOTHING;
+        e->selected = e->anchor = i;
+    } else if (ctrl) {
+        mark(e, i, true);
+        e->selected = e->anchor = i;
+    } else {
+        mark_only(e, i);
+    }
+    memcpy(e->before, e->marks, sizeof(e->before));
+    if (e->press == PRESS_FRAME && !ctrl && !extend)
+        memset(e->before, 0, sizeof(e->before));
+}
+
+/* Markiert, was der Rahmen berührt - zu dem, was es vorher schon war. */
+static void mark_frame(explorer_t *e)
+{
+    rect_t l = list_rect(e);
+    int y = e->drag_y < l.y ? l.y : e->drag_y >= l.y + l.h ? l.y + l.h - 1 : e->drag_y;
+    int a = e->frame_y, b = y - l.y + e->top * ROW_H;
+    int from = a < b ? a : b, to = a < b ? b : a;
+    mark_none(e);
+    for (int i = 0; i < e->count; i++)
+        mark(e, i, e->before[i] || (to >= i * ROW_H && from < (i + 1) * ROW_H));
+    if (e->count > 0) {
+        int row = b / ROW_H;
+        e->selected = e->anchor = row < e->count ? row : e->count - 1;
+    }
+}
+
 static void mouse_down(explorer_t *e, const event_t *ev)
 {
     if (e->mode == MODE_CONFIRM) {
@@ -1247,7 +1725,7 @@ static void mouse_down(explorer_t *e, const event_t *ev)
     }
     if (e->mode == MODE_RENAME) {
         if (rect_contains(input_rect(e), ev->x, ev->y)) {
-            e->marked = 0;
+            e->input_marked = 0;
             return;
         }
         /* Ein Klick daneben übernimmt den Namen, wie unter Windows. */
@@ -1300,57 +1778,65 @@ static void mouse_down(explorer_t *e, const event_t *ev)
         refresh(e);
         return;
     }
-    if (rect_contains(list_rect(e), ev->x, ev->y)) {
-        int i = row_at(e, ev->x, ev->y);
-        bool again = i >= 0 && i == e->selected && ev->clicks == 2;
-        e->selected = i;
-        if (again) {
-            run(e, e->trash ? CMD_RESTORE : CMD_OPEN);
-        } else if (i >= 0) {            /* vielleicht wird daraus ein Ziehen */
-            e->pressed = true;
-            e->press_x = ev->x;
-            e->press_y = ev->y;
-        }
-    }
+    if (rect_contains(list_rect(e), ev->x, ev->y))
+        press_row(e, ev);
+}
+
+/* Steht der Zeiger beim Ziehen am oberen (-1) oder unteren (1) Rand der Liste? */
+static int at_edge(const explorer_t *e)
+{
+    rect_t l = list_rect(e);
+    if (!e->dragging || e->drag_x < l.x)
+        return 0;
+    if (e->drag_y < l.y + ROW_H / 2 && (e->press == PRESS_FRAME || e->drag_y >= l.y - ROW_H))
+        return e->top > 0 ? -1 : 0;
+    return e->drag_y >= l.y + l.h - ROW_H / 2 && e->top < e->count - list_rows(e) ? 1 : 0;
 }
 
 /* true: Es wird gezogen, das Bild ändert sich. */
 static bool drag_move(explorer_t *e, const event_t *ev)
 {
     int dx = ev->x - e->press_x, dy = ev->y - e->press_y;
-    if (!e->pressed)
-        return false;
     if (dx * dx + dy * dy >= DRAG_START * DRAG_START)
         e->dragging = true;
     e->drag_x = ev->x;
     e->drag_y = ev->y;
-    if (e->dragging) {                  /* am Rand der Liste rollt sie mit */
-        rect_t l = list_rect(e);
-        if (ev->x >= l.x && ev->y >= l.y - ROW_H && ev->y < l.y + ROW_H / 2)
-            e->top--;
-        else if (ev->x >= l.x && ev->y >= l.y + l.h - ROW_H / 2)
-            e->top++;
-        clamp_top(e);
-    }
+    e->drag_copy = (ev->mods & MOD_CTRL) && !e->trash;
+    if (e->dragging && e->press == PRESS_FRAME)
+        mark_frame(e);
     return e->dragging;
+}
+
+/* Am Rand der Liste rollt sie im Takt mit. */
+static void drag_scroll(explorer_t *e)
+{
+    e->top += at_edge(e);
+    clamp_top(e);
+    if (e->press == PRESS_FRAME)
+        mark_frame(e);
 }
 
 static void drag_end(explorer_t *e, const event_t *ev)
 {
-    char folder[FS_PATH_MAX], path[FS_PATH_MAX];
+    char folder[FS_PATH_MAX];
     rect_t where;
-    bool dropped = e->dragging;
-    e->pressed = e->dragging = false;
+    const bool dropped = e->dragging && e->press == PRESS_DRAG;
+    const bool clicked = e->press != PRESS_NONE && !e->dragging;
+    e->press = PRESS_NONE;
+    e->dragging = false;
+    if (clicked && e->then == THEN_ONLY_THIS)
+        mark_only(e, e->selected);
+    else if (clicked && e->then == THEN_UNMARK)
+        mark(e, e->selected, false);
     if (!dropped)
         return;
     drop_t drop = drop_at(e, ev->x, ev->y, folder, &where);
-    current_path(e, path);
     if (drop == DROP_TRASH)
-        trash_item(e);
+        trash_marked(e);
     else if (drop == DROP_FOLDER && e->trash)
-        restore_item(e, folder);
+        restore_marked(e, folder);
     else if (drop == DROP_FOLDER)
-        transfer(e, path, folder, true);
+        transfer_marked(e, folder, !(ev->mods & MOD_CTRL));
 }
 
 static void context_menu(explorer_t *e, const event_t *ev)
@@ -1359,17 +1845,36 @@ static void context_menu(explorer_t *e, const event_t *ev)
         return;
     if (!rect_contains(list_rect(e), ev->x, ev->y))
         return;
-    e->selected = row_at(e, ev->x, ev->y);
+    /* Auf etwas Markiertem gilt das Menü allem, was markiert ist. */
+    int row = row_at(e, ev->x, ev->y);
+    if (row < 0 || !e->marks[row])
+        mark_only(e, row);
+    else
+        e->selected = e->anchor = row;
+    say(e, false, "");
     const listed_t *item = current(e);
+    const bool none = e->mark_count == 0;
 
     if (e->trash) {
         const menu_item_t items[] = {
-            { "Zurückholen", "Enter", CMD_RESTORE, !item },
-            { "Endgültig löschen ...", "Entf", CMD_PURGE, !item },
+            { "Zurückholen", "Enter", CMD_RESTORE, none },
+            { "Endgültig löschen ...", "Entf", CMD_PURGE, none },
             { NULL, NULL, 0, false },
+            { "Alles markieren", "Strg+A", CMD_ALL, e->count == 0 },
             { "Papierkorb leeren ...", NULL, CMD_EMPTY, e->trash_count == 0 },
         };
-        window_show_menu(e->window, ev->x, ev->y, items, 4);
+        window_show_menu(e->window, ev->x, ev->y, items, 5);
+    } else if (!item && !none) {
+        const menu_item_t items[] = {
+            { "Öffnen", "Enter", CMD_OPEN, false },
+            { NULL, NULL, 0, false },
+            { "Ausschneiden", "Strg+X", CMD_CUT, false },
+            { "Kopieren", "Strg+C", CMD_COPY, false },
+            { "Kopien anlegen", NULL, CMD_DUPLICATE, false },
+            { NULL, NULL, 0, false },
+            { "Löschen", "Entf", CMD_TRASH, false },
+        };
+        window_show_menu(e->window, ev->x, ev->y, items, 7);
     } else if (item) {
         bool picture = !item->folder && file_is_picture(item->name);
         menu_item_t items[MENU_ITEMS_MAX];
@@ -1394,10 +1899,11 @@ static void context_menu(explorer_t *e, const event_t *ev)
             { "Neuer Ordner", "Strg+Umschalt+N", CMD_NEW_FOLDER, false },
             { "Neue Datei", "Strg+N", CMD_NEW, false },
             { NULL, NULL, 0, false },
-            { "Einfügen", "Strg+V", CMD_PASTE, !clipboard[0] },
+            { "Einfügen", "Strg+V", CMD_PASTE, !clipboard_has_files() },
+            { "Alles markieren", "Strg+A", CMD_ALL, e->count == 0 },
             { "Eine Ebene höher", "Rücktaste", CMD_UP, !*e->folder },
         };
-        window_show_menu(e->window, ev->x, ev->y, items, 5);
+        window_show_menu(e->window, ev->x, ev->y, items, 6);
     }
 }
 
@@ -1434,9 +1940,14 @@ void explorer_app(void *arg)
 
     for (;;) {
         event_t ev;
-        if (!window_get_event(e->window, &ev, 400)) {
+        if (!window_get_event(e->window, &ev, at_edge(e) ? EDGE_MS : 400)) {
+            if (at_edge(e)) {
+                drag_scroll(e);
+                draw(e);
+                continue;
+            }
             /* Hat ein anderes Programm etwas geändert? (Nicht mitten in einer Eingabe.) */
-            if (e->generation == fs_generation() || e->mode != MODE_LIST || e->pressed)
+            if (e->generation == fs_generation() || e->mode != MODE_LIST || e->press)
                 continue;
             refresh(e);
             draw(e);
@@ -1444,7 +1955,7 @@ void explorer_app(void *arg)
         }
         if (ev.type == EV_CLOSE)
             break;
-        if (ev.type == EV_MOUSE_MOVE && e->pressed) {
+        if (ev.type == EV_MOUSE_MOVE && e->press) {
             if (!drag_move(e, &ev))
                 continue;
             e->hover = -1;
@@ -1472,9 +1983,11 @@ void explorer_app(void *arg)
             e->top -= ev.y * 3;
             clamp_top(e);
             e->hover = -1;
-        } else if (ev.type == EV_KEY && e->pressed) {
-            if (ev.key == 27)           /* doch nicht: alles bleibt, wo es ist */
-                e->pressed = e->dragging = false;
+        } else if (ev.type == EV_KEY && e->press) {
+            if (ev.key == 27) {         /* doch nicht: alles bleibt, wo es ist */
+                e->press = PRESS_NONE;
+                e->dragging = false;
+            }
         } else if (ev.type == EV_KEY && e->mode == MODE_CONFIRM) {
             confirm_key(e, ev.key);
         } else if (ev.type == EV_KEY && e->mode == MODE_RENAME) {

@@ -1,9 +1,9 @@
 /*
  * Texteditor: bearbeitet eine der eigenen Dateien (siehe fs.h).
  *
- * Der Text liegt als ein zusammenhängender UTF-8-Puffer im Speicher; die
- * Schreibmarke ist eine Byte-Position darin. Zeilen werden nicht umbrochen -
- * bei langen Zeilen wandert der sichtbare Ausschnitt seitlich mit.
+ * Alles, was mit dem Text selbst geschieht - Tippen, Markieren, Rückgängig -,
+ * macht das Textfeld (textedit.h). Hier geht es um die Datei, das Öffnen, die
+ * Statuszeile und das Suchfeld darin.
  */
 #include "apps.h"
 #include "console.h"
@@ -16,6 +16,7 @@
 #include "string.h"
 #include "textedit.h"
 
+#define KEY_F3       (KEY_F1 + 2)
 #define COLS         90
 #define ROWS         27
 #define STATUS_H     26
@@ -27,9 +28,11 @@
 #define C_LINK       RGB(48, 104, 196)
 #define C_MUTED      RGB(120, 124, 134)
 #define C_SELECTED   RGB(210, 226, 250)
+#define C_MARKED     RGB(74, 106, 160)
 
 typedef enum {
     MODE_EDIT,
+    MODE_FIND,                          /* wie MODE_EDIT; die Statuszeile ist ein Suchfeld */
     MODE_OPEN,                          /* Dateiname wird abgefragt */
     MODE_UNSAVED,                       /* Schließen trotz ungesicherter Änderungen? */
 } edit_mode_t;
@@ -49,6 +52,13 @@ typedef struct {
     char input[FS_PATH_MAX];
     size_t input_len;
 
+    char find[100];                     /* der gesuchte Text; bleibt für F3 stehen */
+    size_t find_len;
+    bool find_fresh;                    /* Tippen ersetzt ihn, statt ihn zu verlängern */
+
+    bool dragging;                      /* mit der Maus wird markiert ... */
+    int drag_x, drag_y;                 /* ... und hier steht der Zeiger */
+
     char message[200];
     bool warning;
 } editor_t;
@@ -62,11 +72,6 @@ static void set_message(editor_t *e, bool warning, const char *text)
 {
     strlcpy(e->message, text, sizeof(e->message));
     e->warning = warning;
-}
-
-static bool continuation(char c)
-{
-    return ((uint8_t)c & 0xC0) == 0x80;
 }
 
 /* --- Laden und Speichern ---------------------------------------------------------------- */
@@ -188,7 +193,7 @@ static bool save_file(editor_t *e)
         sound_play(SOUND_ERROR);
         return false;
     }
-    e->edit.modified = false;
+    textedit_saved(&e->edit);
     const file_t *f = fs_find(e->path);
     if (elsewhere)
         set_message(e, true, "Den Ordner gibt es nicht mehr - liegt jetzt bei den eigenen Dateien");
@@ -297,10 +302,37 @@ static void draw_open(editor_t *e, surface_t *s)
     }
 }
 
+/* Die Statuszeile beim Suchen: das Suchfeld, rechts, was dabei herauskam */
+static void draw_find(editor_t *e, surface_t *s)
+{
+    const int y = TEXT_H + 5;
+    const char *hint = e->message[0] ? e->message
+                                     : "Enter weiter   Umschalt+Enter zurück   Esc fertig";
+    int x = gfx_text(s, 8, y, "Suchen: ", C_STATUS_TXT, true);
+    int width = gfx_text_width(e->find);
+    if (e->find_fresh)
+        gfx_fill(s, x, y, width, FONT_H, C_MARKED);
+    gfx_text(s, x, y, e->find, C_STATUS_TXT, false);
+    gfx_fill(s, x + width + 1, y, 2, FONT_H, C_STATUS_TXT);
+    int hint_x = WIDTH - 8 - gfx_text_width(hint);
+    if (hint_x > x + width + 16)
+        gfx_text(s, hint_x, y, hint, e->warning ? C_WARN : C_STATUS_TXT, false);
+}
+
+static int marked_characters(const textedit_t *t)
+{
+    size_t from, to;
+    int count = 0;
+    textedit_selection(t, &from, &to);
+    for (; from < to; from++)
+        count += ((uint8_t)t->text[from] & 0xC0) != 0x80;
+    return count;
+}
+
 static void draw(editor_t *e)
 {
     surface_t *s = window_surface(e->window);
-    char status[FS_PATH_MAX + 64];
+    char status[FS_PATH_MAX + 64], marked[48];
 
     if (e->mode == MODE_OPEN) {
         draw_open(e, s);
@@ -315,6 +347,8 @@ static void draw(editor_t *e)
         ksnprintf(status, sizeof(status),
                   "Ungesicherte Änderungen:  S speichern   V verwerfen   Esc zurück");
         gfx_text(s, 8, TEXT_H + 5, status, C_WARN, true);
+    } else if (e->mode == MODE_FIND) {
+        draw_find(e, s);
     } else if (e->mode == MODE_OPEN) {
         gfx_text(s, 8, TEXT_H + 5,
                  e->message[0] ? e->message
@@ -327,7 +361,12 @@ static void draw(editor_t *e)
                   e->edit.modified ? " *" : "", line, column);
         int x = gfx_text(s, 8, TEXT_H + 5, status, C_STATUS_TXT, true);
         const char *hint = e->message[0] ? e->message
-                                         : "Strg+S speichern   Strg+O öffnen";
+                                         : "Strg+S speichern   Strg+O öffnen   Strg+F suchen";
+        int count = e->message[0] ? 0 : marked_characters(&e->edit);
+        if (count > 0) {
+            ksnprintf(marked, sizeof(marked), "%d Zeichen markiert", count);
+            hint = marked;
+        }
         int hint_x = WIDTH - 8 - gfx_text_width(hint);
         if (hint_x > x + 16)
             gfx_text(s, hint_x, TEXT_H + 5, hint,
@@ -346,7 +385,7 @@ static void start_open(editor_t *e)
 }
 
 /* true: Das Fenster soll geschlossen werden. */
-static bool key_open(editor_t *e, int key)
+static bool key_open(editor_t *e, int key, int mods)
 {
     if (key == 27) {
         if (!e->edit.text)
@@ -373,29 +412,103 @@ static bool key_open(editor_t *e, int key)
         reveal(e);
     } else if (key == '\b' && e->input_len == 0 && *e->folder) {
         open_row(e, 0);                 /* eine Ebene höher */
-    } else if (key == '\b') {
-        while (e->input_len > 0 && continuation(e->input[e->input_len - 1]))
-            e->input_len--;
-        if (e->input_len > 0)
-            e->input_len--;
-        e->input[e->input_len] = '\0';
-    } else if (key >= 32 && key < 0x800 && key != 127 &&
-               e->input_len + 3 < sizeof(e->input)) {
-        if (key < 0x80) {
-            e->input[e->input_len++] = (char)key;
-        } else {
-            e->input[e->input_len++] = (char)(0xC0 | (key >> 6));
-            e->input[e->input_len++] = (char)(0x80 | (key & 0x3F));
-        }
-        e->input[e->input_len] = '\0';
+    } else {
+        textline_key(e->input, &e->input_len, sizeof(e->input), key, mods, 0);
     }
     return false;
 }
 
+/* --- Suchen ------------------------------------------------------------------------------- */
+
+/* step wie bei textedit_find() */
+static void find(editor_t *e, int step)
+{
+    find_t found = textedit_find(&e->edit, e->find, e->find_len, step);
+    if (e->find_len == 0)
+        set_message(e, false, "");
+    else if (found == FIND_NOTHING)
+        set_message(e, true, "Nicht gefunden");
+    else if (found == FIND_WRAPPED && step)
+        set_message(e, false, step > 0 ? "Am Ende angekommen - weiter von vorn"
+                                       : "Am Anfang angekommen - weiter von hinten");
+    else
+        set_message(e, false, "");
+}
+
+/* Öffnet das Suchfeld; was markiert ist, wird gleich gesucht. */
+static void start_find(editor_t *e)
+{
+    const textedit_t *t = &e->edit;
+    size_t from, to;
+    bool line = textedit_selection(t, &from, &to) && to - from < sizeof(e->find);
+    for (size_t i = from; i < to && line; i++)
+        line = t->text[i] != '\n';
+    if (line) {
+        memcpy(e->find, t->text + from, to - from);
+        e->find_len = to - from;
+        e->find[e->find_len] = '\0';
+    }
+    e->find_fresh = e->find_len > 0;
+    e->mode = MODE_FIND;
+    set_message(e, false, "");
+}
+
+/* false: Die Taste gehört nicht zum Suchfeld. */
+static bool key_find(editor_t *e, int key, int mods)
+{
+    if (key == 27) {
+        e->mode = MODE_EDIT;
+        set_message(e, false, "");
+        return true;
+    }
+    if (key == '\n' || key == KEY_F3) {
+        e->find_fresh = false;
+        find(e, mods & MOD_SHIFT ? -1 : 1);
+        return true;
+    }
+    bool copy = (mods & MOD_CTRL) && key == 3;
+    bool typed = key == '\b' || (key >= ' ' && key < 0x800 && !(mods & MOD_CTRL)) ||
+                 ((mods & MOD_CTRL) && (key == 22 || key == 24));
+    if (!copy && !typed)
+        return false;
+    if (typed && e->find_fresh && !((mods & MOD_CTRL) && key == 24)) {
+        e->find_len = 0;
+        e->find[0] = '\0';
+    }
+    textline_key(e->find, &e->find_len, sizeof(e->find), key, mods, 0);
+    if (typed) {
+        e->find_fresh = false;
+        find(e, 0);                     /* gleich mitsuchen */
+    }
+    return true;
+}
+
+/* Zu wenig Speicher oder zu viel Text: Das soll niemand übersehen. */
+static void check_refused(editor_t *e)
+{
+    if (!e->edit.refused)
+        return;
+    e->edit.refused = false;
+    set_message(e, true, "Das ging nicht: zu viel Text oder zu wenig Speicher");
+    sound_play(SOUND_ERROR);
+}
+
 static void key_edit(editor_t *e, int key, int mods)
 {
+    if (e->mode == MODE_FIND) {
+        if (key_find(e, key, mods))
+            return;
+        e->mode = MODE_EDIT;            /* gilt dem Text: Das Suchen ist beendet */
+    }
     set_message(e, false, "");
-    if ((mods & MOD_CTRL) && key == 19) {               /* Strg+S */
+    if ((mods & MOD_CTRL) && key == 6) {                /* Strg+F */
+        start_find(e);
+    } else if (key == KEY_F3) {
+        if (e->find_len == 0)
+            start_find(e);
+        else
+            find(e, mods & MOD_SHIFT ? -1 : 1);
+    } else if ((mods & MOD_CTRL) && key == 19) {        /* Strg+S */
         save_file(e);
     } else if ((mods & MOD_CTRL) && key == 15) {        /* Strg+O */
         if (e->edit.modified)
@@ -404,7 +517,61 @@ static void key_edit(editor_t *e, int key, int mods)
             start_open(e);
     } else {
         textedit_key(&e->edit, key, mods);
+        check_refused(e);
     }
+}
+
+/* --- Maus und Menü ------------------------------------------------------------------------- */
+
+/* Im Textfeld zählt x ab der ersten Spalte; links davon stehen die Zeilennummern. */
+static int text_x(const editor_t *e, int x)
+{
+    return x - (textedit_width(&e->edit, true) - textedit_width(&e->edit, false));
+}
+
+static void mouse_edit(editor_t *e, const event_t *ev)
+{
+    if (ev->type == EV_MOUSE_DOWN && ev->y < TEXT_H) {
+        e->mode = MODE_EDIT;
+        set_message(e, false, "");
+        textedit_press(&e->edit, text_x(e, ev->x), ev->y, (ev->run - 1) % 3 + 1,
+                       ev->mods & MOD_SHIFT);
+        e->dragging = true;
+    } else if (ev->type == EV_MOUSE_MOVE && e->dragging) {
+        textedit_drag(&e->edit, text_x(e, ev->x), ev->y);
+    }
+    e->drag_x = ev->x;
+    e->drag_y = ev->y;
+}
+
+enum { CMD_FIND = 1, CMD_SAVE };
+
+static void show_menu(editor_t *e, int x, int y)
+{
+    menu_item_t items[TEXTEDIT_MENU + 3];
+    int n;
+    e->mode = MODE_EDIT;
+    set_message(e, false, "");
+    textedit_context(&e->edit, text_x(e, x), y);
+    n = textedit_menu(&e->edit, items);
+    items[n++] = (menu_item_t){ NULL, NULL, 0, false };
+    items[n++] = (menu_item_t){ "Suchen", "Strg+F", CMD_FIND, false };
+    items[n++] = (menu_item_t){ "Speichern", "Strg+S", CMD_SAVE, false };
+    window_show_menu(e->window, x, y, items, n);
+}
+
+static void menu_command(editor_t *e, int id)
+{
+    if (e->mode != MODE_EDIT)
+        return;
+    set_message(e, false, "");
+    if (id == CMD_FIND)
+        start_find(e);
+    else if (id == CMD_SAVE)
+        save_file(e);
+    else
+        textedit_command(&e->edit, id);
+    check_refused(e);
 }
 
 static void click_open(editor_t *e, int x, int y)
@@ -430,6 +597,7 @@ void editor_app(void *arg)
     if (e && e->window) {
         window_set_icon(e->window, ICON_EDITOR);
         window_set_resizable(e->window, 46 * FONT_W, 10 * LINE_H + STATUS_H);
+        window_own_key(e->window, KEY_F3);
     }
     if (!e || !e->window) {
         kfree(e);
@@ -449,8 +617,16 @@ void editor_app(void *arg)
     for (bool running = true; running; ) {
         draw(e);
 
+        /* Steht der Zeiger beim Markieren über oder unter dem Text, rollt der von selbst weiter. */
         event_t ev;
-        window_get_event(e->window, &ev, 0);
+        bool beyond = e->dragging && (e->drag_y < 4 || e->drag_y >= TEXT_H - 4);
+        if (!window_get_event(e->window, &ev, beyond ? 40 : 0)) {
+            textedit_drag(&e->edit, text_x(e, e->drag_x), e->drag_y);
+            continue;
+        }
+        const bool editing = e->mode == MODE_EDIT || e->mode == MODE_FIND;
+        if (ev.type == EV_MOUSE_UP || ev.type == EV_KEY || ev.type == EV_CLOSE)
+            e->dragging = false;
         if (ev.type == EV_RESIZE) {
             /* So viele Spalten und Zeilen, wie in die neue Fläche passen */
             int fixed = textedit_width(&e->edit, true) - e->edit.columns * FONT_W;
@@ -479,24 +655,22 @@ void editor_app(void *arg)
                 e->mode = MODE_EDIT;
             }
         } else if (ev.type == EV_KEY && e->mode == MODE_OPEN) {
-            running = !key_open(e, ev.key);
+            running = !key_open(e, ev.key, ev.mods);
         } else if (ev.type == EV_KEY) {
             key_edit(e, ev.key, ev.mods);
-        } else if (ev.type == EV_SCROLL && e->mode == MODE_EDIT) {
-            /* Mausrad: die Schreibmarke wandert, die Ansicht folgt ihr */
-            int steps = ev.y > 0 ? ev.y : -ev.y;
-            for (int i = 0; i < 3 * steps && i < 60; i++)
-                key_edit(e, ev.y > 0 ? KEY_UP : KEY_DOWN, 0);
+        } else if (ev.type == EV_SCROLL && editing) {
+            textedit_scroll(&e->edit, -3 * ev.y);
         } else if (ev.type == EV_SCROLL && e->mode == MODE_OPEN) {
             int max = list_count(e) - LIST_ROWS;
             e->top -= ev.y * 3;
             e->top = e->top > max ? max : e->top;
             e->top = e->top < 0 ? 0 : e->top;
-        } else if (ev.type == EV_MOUSE_DOWN && e->mode == MODE_EDIT) {
-            if (ev.y < TEXT_H)
-                textedit_click(&e->edit, ev.x - (WIDTH - textedit_width(&e->edit, false)),
-                               ev.y);
-            set_message(e, false, "");
+        } else if ((ev.type == EV_MOUSE_DOWN || ev.type == EV_MOUSE_MOVE) && editing) {
+            mouse_edit(e, &ev);
+        } else if (ev.type == EV_CONTEXT && editing && ev.y < TEXT_H) {
+            show_menu(e, ev.x, ev.y);
+        } else if (ev.type == EV_MENU) {
+            menu_command(e, ev.key);
         } else if (ev.type == EV_MOUSE_DOWN && e->mode == MODE_OPEN) {
             click_open(e, ev.x, ev.y);
         }

@@ -1,8 +1,13 @@
 /*
  * Terminalfenster: eine Konsole (siehe console.h), die Text in ein Fenster
  * zeichnet und Tastendrücke aus dessen Ereignissen liest. Darin läuft die Shell.
+ *
+ * Mit der Maus lässt sich etwas markieren und mit Strg+C kopieren. Eingefügt
+ * wird mit Strg+V, als wäre es getippt - Zeilenwechsel werden dabei zu
+ * Leerzeichen, damit kein kopierter Text von selbst Befehle ausführt.
  */
 #include "apps.h"
+#include "clipboard.h"
 #include "console.h"
 #include "cpu.h"
 #include "gui.h"
@@ -20,6 +25,8 @@
 
 #define C_BACKGROUND RGB(16, 18, 24)
 #define C_CURSOR     RGB(170, 176, 188)
+#define C_MARKED     RGB(58, 84, 134)
+#define PASTE_MAX    1000
 
 static const color_t palette[COLOR_COUNT] = {
     [COLOR_DEFAULT] = RGB(204, 208, 216),
@@ -46,6 +53,13 @@ typedef struct {
     uint32_t utf_codepoint;
     int cols, rows;                     /* Größe des Zeichenrasters */
     cell_t *cells;                      /* rows * cols Zellen */
+
+    /* Markiert sind die Zellen zwischen diesen beiden Nummern (Zeile * cols + Spalte). */
+    int mark_from, mark_to;
+    bool dragging;
+
+    char paste[PASTE_MAX];              /* Eingefügtes, das noch gelesen werden muss */
+    const char *paste_at;
 } terminal_t;
 
 static cell_t *cell(terminal_t *t, int col, int row)
@@ -59,11 +73,36 @@ static void draw_cell(terminal_t *t, int col, int row, bool cursor)
     int y = PADDING + row * FONT_H;
     uint8_t ch = cell(t, col, row)->ch;
     color_t fg = palette[cell(t, col, row)->color];
+    int at = row * t->cols + col;
+    bool marked = (at >= t->mark_from && at < t->mark_to) || (at >= t->mark_to && at < t->mark_from);
 
-    gfx_fill(t->surface, x, y, FONT_W, FONT_H, cursor ? C_CURSOR : C_BACKGROUND);
+    gfx_fill(t->surface, x, y, FONT_W, FONT_H, marked ? C_MARKED : cursor ? C_CURSOR : C_BACKGROUND);
+    cursor = cursor && !marked;
     if (ch > ' ')
         gfx_glyph(t->surface, x, y, ch, cursor ? C_BACKGROUND : fg, false);
     window_invalidate(t->window, x, y, FONT_W, FONT_H);
+}
+
+/* Ändert die Markierung und zeichnet, was sich dadurch ändert. */
+static void mark(terminal_t *t, int from, int to)
+{
+    int old_from = t->mark_from, old_to = t->mark_to;
+    if (from == old_from && to == old_to)
+        return;
+    t->mark_from = from;
+    t->mark_to = to;
+    int first = old_from < old_to ? old_from : old_to, last = old_from < old_to ? old_to : old_from;
+    if (old_from == old_to) {
+        first = from < to ? from : to;
+        last = from < to ? to : from;
+    } else if (from != to) {
+        first = from < first ? from : first;
+        first = to < first ? to : first;
+        last = from > last ? from : last;
+        last = to > last ? to : last;
+    }
+    for (int i = first; i < last; i++)
+        draw_cell(t, i % t->cols, i / t->cols, i == t->row * t->cols + t->col);
 }
 
 static void scroll(terminal_t *t)
@@ -136,6 +175,7 @@ static void term_putc(console_t *self, char c)
 
     /* Mehrere Tasks können auf dasselbe Terminal schreiben: kurz sperren. */
     uint64_t flags = irq_save();
+    mark(t, 0, 0);                      /* der Inhalt ändert sich: Die Stellen stimmen nicht mehr */
     if (t->utf_pending > 0 && (b & 0xC0) == 0x80) {
         t->utf_codepoint = (t->utf_codepoint << 6) | (b & 0x3F);
         if (--t->utf_pending == 0)
@@ -166,6 +206,7 @@ static void term_clear(console_t *self)
     terminal_t *t = (terminal_t *)self;
     uint64_t flags = irq_save();
     memset(t->cells, 0, (size_t)t->cols * t->rows * sizeof(cell_t));
+    t->mark_from = t->mark_to = 0;
     t->col = 0;
     t->row = 0;
     gfx_fill(t->surface, 0, 0, t->surface->width, t->surface->height,
@@ -215,6 +256,7 @@ static void resize(terminal_t *t, int width, int height)
                (size_t)n * sizeof(cell_t));
     }
     cell_t *old = t->cells;
+    t->mark_from = t->mark_to = 0;
     t->cells = cells;
     t->cols = cols;
     t->rows = rows;
@@ -227,18 +269,140 @@ static void resize(terminal_t *t, int width, int height)
     kfree(old);
 }
 
+/* --- Zwischenablage ----------------------------------------------------------------- */
+
+/*
+ * Kopiert, was markiert ist: Leerraum am Zeilenende bleibt weg, und Zeilen, die
+ * bis an den rechten Rand beschrieben sind, gehen ohne Umbruch in die nächste über.
+ */
+static void copy(terminal_t *t)
+{
+    int from = t->mark_from < t->mark_to ? t->mark_from : t->mark_to;
+    int to = t->mark_from < t->mark_to ? t->mark_to : t->mark_from;
+    size_t n = 0;
+    char *text = from < to ? kmalloc((size_t)(to - from) * 2 + (size_t)t->rows + 1) : NULL;
+    if (!text)
+        return;
+    while (from < to) {
+        int end = (from / t->cols + 1) * t->cols, last = end < to ? end : to;
+        bool full = t->cells[end - 1].ch > ' ';
+        while (last > from && t->cells[last - 1].ch <= ' ')
+            last--;
+        for (int i = from; i < last; i++) {
+            uint8_t ch = t->cells[i].ch;
+            if (ch >= 0x80)
+                text[n++] = (char)(0xC0 | (ch >> 6));
+            text[n++] = ch >= 0x80 ? (char)(0x80 | (ch & 0x3F)) : ch < ' ' ? ' ' : (char)ch;
+        }
+        if (end < to && !full)
+            text[n++] = '\n';
+        from = end;
+    }
+    if (n > 0)
+        clipboard_set_text(text, n);
+    kfree(text);
+}
+
+static void paste(terminal_t *t)
+{
+    if (clipboard_line(t->paste, sizeof(t->paste)) > 0)
+        t->paste_at = t->paste;
+}
+
+/* Die Lücke zwischen zwei Zellen, die dem Zeiger am nächsten ist */
+static int cell_at(const terminal_t *t, int x, int y)
+{
+    int col = x > PADDING ? (x - PADDING + FONT_W / 2) / FONT_W : 0;
+    int row = y > PADDING ? (y - PADDING) / FONT_H : 0;
+    col = col > t->cols ? t->cols : col;
+    if (row >= t->rows)
+        return t->rows * t->cols;
+    return row * t->cols + col;
+}
+
+/* Doppelklick markiert, was bis zu den nächsten Leerstellen reicht; der dritte Klick die Zeile. */
+static void mark_around(terminal_t *t, int x, int y, bool line)
+{
+    int at = cell_at(t, x - FONT_W / 2, y), cells = t->rows * t->cols;
+    if (at >= cells)
+        return;
+    int start = at / t->cols * t->cols, from = at, to = at;
+    if (line) {
+        mark(t, start, start + t->cols);
+        return;
+    }
+    while (from > start && t->cells[from - 1].ch > ' ')
+        from--;
+    while (to < start + t->cols && t->cells[to].ch > ' ')
+        to++;
+    mark(t, from, t->cells[at].ch > ' ' ? to : from);
+}
+
+enum { CMD_COPY = 1, CMD_PASTE };
+
+static void handle_mouse(terminal_t *t, const event_t *ev)
+{
+    uint64_t flags = irq_save();        /* andere Tasks können gleichzeitig hierhin schreiben */
+    if (ev->type == EV_MOUSE_DOWN) {
+        int at = cell_at(t, ev->x, ev->y), run = (ev->run - 1) % 3;
+        t->dragging = run == 0;
+        if (run > 0)
+            mark_around(t, ev->x, ev->y, run == 2);
+        else if (ev->mods & MOD_SHIFT && t->mark_from != t->mark_to)
+            mark(t, t->mark_from, at);
+        else
+            mark(t, at, at);
+    } else if (ev->type == EV_MOUSE_MOVE && t->dragging) {
+        mark(t, t->mark_from, cell_at(t, ev->x, ev->y));
+    } else if (ev->type == EV_MOUSE_UP) {
+        t->dragging = false;
+    }
+    irq_restore(flags);
+}
+
+static void copy_marked(terminal_t *t)
+{
+    copy(t);
+    uint64_t flags = irq_save();
+    mark(t, 0, 0);
+    irq_restore(flags);
+}
+
 static int term_getchar(console_t *self)
 {
     terminal_t *t = (terminal_t *)self;
     while (!t->closed) {
         event_t ev;
+        if (t->paste_at && *t->paste_at)
+            return (int)utf8_next(&t->paste_at);
         window_get_event(t->window, &ev, 0);
-        if (ev.type == EV_CLOSE)
+        const bool marked = t->mark_from != t->mark_to;
+        if (ev.type == EV_CLOSE) {
             t->closed = true;
-        else if (ev.type == EV_RESIZE)
+        } else if (ev.type == EV_RESIZE) {
             resize(t, ev.x, ev.y);
-        else if (ev.type == EV_KEY && !(ev.mods & MOD_ALT))
-            return ev.key;
+        } else if (ev.type == EV_CONTEXT) {
+            const menu_item_t items[] = {
+                { "Kopieren", "Strg+C", CMD_COPY, !marked },
+                { "Einfügen", "Strg+V", CMD_PASTE, !clipboard_has_text() },
+            };
+            window_show_menu(t->window, ev.x, ev.y, items, 2);
+        } else if (ev.type == EV_MENU) {
+            if (ev.key == CMD_COPY)
+                copy_marked(t);
+            else
+                paste(t);
+        } else if (ev.type == EV_KEY && !(ev.mods & MOD_ALT)) {
+            const bool ctrl = ev.mods & MOD_CTRL;
+            if (ctrl && (ev.key == 22 || ev.key == 'V'))
+                paste(t);
+            else if (ctrl && (ev.key == 'C' || (ev.key == 3 && marked)))
+                copy_marked(t);         /* ist nichts markiert, bricht Strg+C die Eingabe ab */
+            else
+                return ev.key;
+        } else {
+            handle_mouse(t, &ev);
+        }
     }
     return -1;
 }

@@ -234,6 +234,7 @@ typedef struct {
     int overlay_widget;
     int picker_selected, picker_top;
     textedit_t edit;
+    bool text_drag;                     /* darin wird mit der Maus markiert */
 
     /* Rückfrage: Passwort über unverschlüsselte Verbindung senden? */
     bool ask_insecure;
@@ -3099,6 +3100,10 @@ static void draw_page(browser_t *b, surface_t *s)
     }
 }
 
+/* Das große Textfeld über der Seite: Hier beginnt sein Inhalt. */
+#define TEXT_X 8
+#define TEXT_Y (CONTENT_Y + 34)
+
 static void draw_overlay(browser_t *b, surface_t *s)
 {
     const widget_t *w = &b->page->widgets[b->overlay_widget];
@@ -3121,7 +3126,7 @@ static void draw_overlay(browser_t *b, surface_t *s)
         gfx_fill(s, 0, CONTENT_Y, WIDTH, CONTENT_H, C_TOOLBAR);
         gfx_text(s, 12, CONTENT_Y + 8, "Text des Formularfelds bearbeiten", C_TEXT, true);
         ui_button(s, done_rect(b), "Fertig (Esc)", true);
-        textedit_draw(&b->edit, s, 8, CONTENT_Y + 34, false);
+        textedit_draw(&b->edit, s, TEXT_X, TEXT_Y, false);
     }
 }
 
@@ -3361,47 +3366,30 @@ static void show_place(browser_t *b, int y, int h)
     clamp_scroll(b);
 }
 
-/* Tippen in einen kurzen Text (Adresszeile, Eingabefeld); false: Taste gehört nicht dazu. */
-static bool type_into(char *text, size_t *len, size_t size, int key)
-{
-    if (key == '\b') {
-        while (*len > 0 && ((uint8_t)text[*len - 1] & 0xC0) == 0x80)
-            (*len)--;
-        if (*len > 0)
-            (*len)--;
-    } else if (key >= 32 && key < 0x800 && key != 127) {
-        if (*len + 3 >= size)
-            return true;
-        if (key < 0x80) {
-            text[(*len)++] = (char)key;
-        } else {
-            text[(*len)++] = (char)(0xC0 | (key >> 6));
-            text[(*len)++] = (char)(0x80 | (key & 0x3F));
-        }
-    } else {
-        return false;
-    }
-    text[*len] = '\0';
-    return true;
-}
+#define FIELD_MAX 2000                  /* so lang darf der Text in einem einzeiligen Feld werden */
 
-static void type_into_widget(widget_t *w, int key)
+static void type_into_widget(widget_t *w, int key, int mods)
 {
     size_t len = w->value ? strlen(w->value) : 0;
-    char *text = kmalloc(len + 4);
+    size_t size = (len > FIELD_MAX ? len : FIELD_MAX) + 1;
+    char *text = kmalloc(size);
     if (!text)
         return;
     if (len)
         memcpy(text, w->value, len);
     text[len] = '\0';
-    if (len < 2000)
-        type_into(text, &len, len + 4, key);
-    else if (key == '\b')
-        type_into(text, &len, len + 4, key);
+    textline_key(text, &len, size, key, mods, w->kind == W_PASSWORD ? LINE_SECRET : 0);
     if (w->value)
         memset(w->value, 0, strlen(w->value));
     kfree(w->value);
-    w->value = text;
+    w->value = kmalloc(len + 1);        /* nicht größer, als der Text ist */
+    if (!w->value) {
+        w->value = text;
+        return;
+    }
+    memcpy(w->value, text, len + 1);
+    memset(text, 0, size);
+    kfree(text);
 }
 
 static void open_text_overlay(browser_t *b, int index)
@@ -3445,7 +3433,7 @@ static bool field_key(browser_t *b, const char *type, int key)
         strlcpy(name, "Enter", sizeof(name));
     else if (key == '\b')
         strlcpy(name, "Backspace", sizeof(name));
-    else if (!type_into(name, &n, sizeof(name), key))
+    else if (!textline_key(name, &n, sizeof(name), key, 0, 0))
         return true;
     return script_event(b->script, b->page->widgets[b->focus].node, type, name);
 }
@@ -3686,7 +3674,7 @@ static void key_pressed(browser_t *b, int key, int mods)
             b->scroll += key == KEY_UP ? -SCROLL_STEP : key == KEY_DOWN ? SCROLL_STEP
                        : key == KEY_PAGE_UP ? -SCROLL_PAGE : SCROLL_PAGE;
             clamp_scroll(b);
-        } else if (!(mods & MOD_CTRL) && type_into(b->find_text, &b->find_len, sizeof(b->find_text), key)) {
+        } else if (textline_key(b->find_text, &b->find_len, sizeof(b->find_text), key, mods, 0)) {
             /* gesucht wird ohne Rücksicht auf Groß- und Kleinschreibung: klein merken */
             for (size_t i = 0; i < b->find_len; i++)
                 b->find_text[i] = fold(b->find_text[i], i > 0 ? b->find_text[i - 1] : 0);
@@ -3772,8 +3760,8 @@ static void key_pressed(browser_t *b, int key, int mods)
         } else if (key == 27) {
             b->address_focus = false;
             set_address(b, strcmp(b->url, START_PAGE) == 0 ? "" : b->url);
-        } else if (key != ' ') {
-            type_into(b->address, &b->address_len, sizeof(b->address), key);
+        } else {
+            textline_key(b->address, &b->address_len, sizeof(b->address), key, mods, LINE_NO_SPACES);
         }
         return;
     }
@@ -3794,8 +3782,15 @@ static void key_pressed(browser_t *b, int key, int mods)
             set_focus(b, -1);
             return;
         }
-        if (key == '\b' || (key >= 32 && key < 0x800 && key != 127)) {
-            if (!field_key(b, "keydown", key) || (key != '\b' && !field_key(b, "keypress", key)))
+        /* Strg+C, Strg+V, Strg+X */
+        const bool clip = (mods & MOD_CTRL) && (key == 3 || key == 22 || key == 24);
+        if (clip && key == 3) {
+            type_into_widget(w, key, mods);
+            return;
+        }
+        if (clip || key == '\b' || (key >= 32 && key < 0x800 && key != 127)) {
+            if (!clip && (!field_key(b, "keydown", key) ||
+                          (key != '\b' && !field_key(b, "keypress", key))))
                 return;
             if (b->script && script_changed(b->script)) {
                 script_show(b);         /* die Seite hat auf die Taste hin etwas umgebaut */
@@ -3804,11 +3799,12 @@ static void key_pressed(browser_t *b, int key, int mods)
                 if (!w || (w->kind != W_TEXT && w->kind != W_PASSWORD))
                     return;
             }
-            type_into_widget(w, key);
+            type_into_widget(w, key, mods);
             if (b->script) {
                 script_field(b->script, w->node, w->value ? w->value : "", -1, -2, false);
                 b->field_changed = true;
-                field_key(b, "keyup", key);
+                if (!clip)
+                    field_key(b, "keyup", key);
             }
             return;
         }
@@ -3832,6 +3828,23 @@ static void key_pressed(browser_t *b, int key, int mods)
     default:            return;
     }
     clamp_scroll(b);
+}
+
+/* Maus und Menü im großen Textfeld über der Seite (gedrückt wird es in mouse_pressed) */
+static void text_event(browser_t *b, const event_t *ev)
+{
+    menu_item_t items[TEXTEDIT_MENU];
+    const int x = ev->x - TEXT_X, y = ev->y - TEXT_Y;
+    if (ev->type == EV_SCROLL) {
+        textedit_scroll(&b->edit, -3 * ev->y);
+    } else if (ev->type == EV_MOUSE_MOVE) {
+        textedit_drag(&b->edit, x, y);
+    } else if (ev->type == EV_MENU) {
+        textedit_command(&b->edit, ev->key);
+    } else if (y >= 0 && y < textedit_height(&b->edit)) {
+        textedit_context(&b->edit, x, y);
+        window_show_menu(b->window, ev->x, ev->y, items, textedit_menu(&b->edit, items));
+    }
 }
 
 static void scroll_to_mouse(browser_t *b, int y)
@@ -4079,9 +4092,10 @@ static void focus_state(browser_t *b)
     restyle_for(b, effect);
 }
 
-static void mouse_pressed(browser_t *b, int x, int y)
+static void mouse_pressed(browser_t *b, const event_t *ev)
 {
     page_t *page = b->page;
+    const int x = ev->x, y = ev->y;
 
     if (b->dialog) {
         dialog_click(b, x, y);
@@ -4092,8 +4106,11 @@ static void mouse_pressed(browser_t *b, int x, int y)
     if (b->overlay == OVERLAY_TEXT) {
         if (rect_contains(done_rect(b), x, y))
             close_text_overlay(b);
-        else if (y >= CONTENT_Y + 34 && y < CONTENT_Y + 34 + textedit_height(&b->edit))
-            textedit_click(&b->edit, x - 8, y - (CONTENT_Y + 34));
+        else if (y >= TEXT_Y && y < TEXT_Y + textedit_height(&b->edit)) {
+            textedit_press(&b->edit, x - TEXT_X, y - TEXT_Y, (ev->run - 1) % 3 + 1,
+                           ev->mods & MOD_SHIFT);
+            b->text_drag = true;
+        }
         return;
     }
     if (b->overlay == OVERLAY_PICKER) {
@@ -4339,8 +4356,13 @@ void browser_app(void *arg)
             clamp_scroll(b);
         } else if (ev.type == EV_MOUSE_DOWN) {
             dragging = ev.x >= SCROLL_X - 2 && b->overlay == OVERLAY_NONE;
-            mouse_pressed(b, ev.x, ev.y);
+            mouse_pressed(b, &ev);
             script_settle(b);
+        } else if (b->overlay == OVERLAY_TEXT &&
+                   (ev.type == EV_CONTEXT || ev.type == EV_MENU || ev.type == EV_SCROLL ||
+                    (ev.type == EV_MOUSE_MOVE && b->text_drag))) {
+            text_event(b, &ev);
+            redraw = true;
         } else if (ev.type == EV_MOUSE_MOVE) {
             if (dragging) {
                 scroll_to_mouse(b, ev.y);
@@ -4358,7 +4380,7 @@ void browser_app(void *arg)
                 }
             }
         } else if (ev.type == EV_MOUSE_UP) {
-            dragging = false;
+            dragging = b->text_drag = false;
         }
     }
 

@@ -8,6 +8,7 @@
  */
 #include "apps.h"
 #include "claude.h"
+#include "clipboard.h"
 #include "console.h"
 #include "cpu.h"
 #include "gui.h"
@@ -16,6 +17,7 @@
 #include "sound.h"
 #include "string.h"
 #include "task.h"
+#include "textedit.h"
 #include "time.h"
 
 #define WIDTH        (app->width)       /* Größe des Fensters - veränderbar */
@@ -66,7 +68,10 @@ typedef struct {
     int confirm_answer;                 /* 0 offen, 1 erlaubt, 2 abgelehnt */
     bool closing;
     bool dirty;
+    bool copied;                        /* die Statuszeile sagt, dass kopiert wurde */
 } app_t;
+
+enum { CMD_COPY = 1, CMD_PASTE };
 
 static void add_entry(app_t *app, entry_kind_t kind, const char *text)
 {
@@ -218,7 +223,9 @@ static void draw(app_t *app)
             gfx_fill(s, x + 1, INPUT_Y + 6, 2, INPUT_H - 12, C_TEXT);
     }
 
-    if (app->busy)
+    if (app->copied)
+        ksnprintf(line, sizeof(line), "Die letzte Antwort liegt in der Zwischenablage");
+    else if (app->busy)
         ksnprintf(line, sizeof(line), "Claude arbeitet ... %llu s",
                   (time_ms() - app->busy_since) / 1000);
     else if (!claude_has_key())
@@ -288,8 +295,27 @@ static void submit(app_t *app)
     app->dirty = true;
 }
 
-static void key_pressed(app_t *app, int key)
+/* Was Claude zuletzt geantwortet hat; NULL: noch nichts */
+static const entry_t *last_answer(const app_t *app)
 {
+    const entry_t *answer = NULL;
+    for (const entry_t *e = app->first; e; e = e->next) {
+        if (e->kind == ENTRY_CLAUDE)
+            answer = e;
+    }
+    return answer;
+}
+
+static void copy_answer(app_t *app)
+{
+    const entry_t *answer = last_answer(app);
+    app->copied = answer && clipboard_set_text(answer->text, strlen(answer->text));
+    app->dirty = true;
+}
+
+static void key_pressed(app_t *app, int key, int mods)
+{
+    app->copied = false;
     if (key == KEY_PAGE_UP) {
         app->scroll += VISIBLE / 2;
     } else if (key == KEY_PAGE_DOWN) {
@@ -299,26 +325,14 @@ static void key_pressed(app_t *app, int key)
             app->confirm_answer = 1;
         else if (key == 'n' || key == 'N' || key == 27)
             app->confirm_answer = 2;
+    } else if ((mods & MOD_CTRL) && key == 3 && app->input_len == 0) {
+        copy_answer(app);
     } else if (app->busy) {
         return;                         /* während Claude arbeitet, ruht die Eingabe */
     } else if (key == '\n') {
         submit(app);
-    } else if (key == '\b') {
-        while (app->input_len > 0 &&
-               ((uint8_t)app->input[app->input_len - 1] & 0xC0) == 0x80)
-            app->input_len--;
-        if (app->input_len > 0)
-            app->input_len--;
-        app->input[app->input_len] = '\0';
-    } else if (key >= 32 && key < 0x800 && key != 127 &&
-               app->input_len + 3 < INPUT_MAX) {
-        if (key < 0x80) {
-            app->input[app->input_len++] = (char)key;
-        } else {
-            app->input[app->input_len++] = (char)(0xC0 | (key >> 6));
-            app->input[app->input_len++] = (char)(0x80 | (key & 0x3F));
-        }
-        app->input[app->input_len] = '\0';
+    } else {
+        textline_key(app->input, &app->input_len, INPUT_MAX, key, mods, 0);
     }
     app->dirty = true;
 }
@@ -377,7 +391,19 @@ void claude_app(void *arg)
             app->dirty = true;
         }
         if (ev.type == EV_KEY) {
-            key_pressed(app, ev.key);
+            key_pressed(app, ev.key, ev.mods);
+        } else if (ev.type == EV_CONTEXT) {
+            const menu_item_t items[] = {
+                { "Letzte Antwort kopieren", app->input_len ? NULL : "Strg+C", CMD_COPY,
+                  !last_answer(app) },
+                { "Einfügen", "Strg+V", CMD_PASTE,
+                  app->busy || app->confirm_pending || !clipboard_has_text() },
+            };
+            window_show_menu(app->window, ev.x, ev.y, items, 2);
+        } else if (ev.type == EV_MENU && ev.key == CMD_COPY) {
+            copy_answer(app);
+        } else if (ev.type == EV_MENU && ev.key == CMD_PASTE) {
+            key_pressed(app, 22, MOD_CTRL);
         } else if (ev.type == EV_SCROLL) {
             int scroll = app->scroll + 3 * ev.y;
             app->scroll = scroll > 0 ? scroll : 0;

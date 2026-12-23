@@ -126,7 +126,7 @@ static bool is_letter(uint8_t c)
     return (c >= 'a' && c <= 'z') || (c >= 0xE0 && c != 0xF7);
 }
 
-static int modifiers(void)
+int keyboard_modifiers(void)
 {
     return (shift ? MOD_SHIFT : 0) | (ctrl ? MOD_CTRL : 0) | (alt ? MOD_ALT : 0) |
            (super ? MOD_SUPER : 0);
@@ -146,7 +146,7 @@ static void handle_super(bool released)
     }
     super = false;
     if (super_alone)
-        gui_post_key(KEY_SUPER, modifiers());
+        gui_post_key(KEY_SUPER, keyboard_modifiers());
     super_alone = false;
 }
 
@@ -181,7 +181,7 @@ void keyboard_handle_scancode(uint8_t scancode, bool extended, bool released)
         default: return;
         }
         if (!released)
-            gui_post_key(key, modifiers());
+            gui_post_key(key, keyboard_modifiers());
         return;
     }
 
@@ -208,11 +208,11 @@ void keyboard_handle_scancode(uint8_t scancode, bool extended, bool released)
 
     /* Funktionstasten: F1-F10 ab 0x3B, F11 und F12 bei 0x57 und 0x58 */
     if (scancode >= 0x3B && scancode <= 0x44) {
-        gui_post_key(KEY_F1 + (scancode - 0x3B), modifiers());
+        gui_post_key(KEY_F1 + (scancode - 0x3B), keyboard_modifiers());
         return;
     }
     if (scancode == 0x57 || scancode == 0x58) {
-        gui_post_key(KEY_F1 + 10 + (scancode - 0x57), modifiers());
+        gui_post_key(KEY_F1 + 10 + (scancode - 0x57), keyboard_modifiers());
         return;
     }
 
@@ -227,7 +227,10 @@ void keyboard_handle_scancode(uint8_t scancode, bool extended, bool released)
     }
     if (!c)
         return;
-    if (ctrl && c >= 'a' && c <= 'z')
-        c &= 0x1F;                      /* Strg+C -> 3, Strg+L -> 12, ... */
-    gui_post_key(c, modifiers());
+    if (ctrl && !altgr && keymap[0][scancode] >= 'a' && keymap[0][scancode] <= 'z') {
+        /* Strg+C -> 3, Strg+L -> 12, mit Umschalt der große Buchstabe - auch bei Feststelltaste */
+        c = keymap[0][scancode];
+        c = shift ? (uint8_t)(c - 32) : c & 0x1F;
+    }
+    gui_post_key(c, keyboard_modifiers());
 }

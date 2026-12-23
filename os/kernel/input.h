@@ -41,6 +41,9 @@ void keyboard_init(void);
 bool keyboard_set_layout(const char *name);
 const char *keyboard_layout_name(void);
 
+/* Welche Umschalttasten (MOD_*) gerade gedrückt sind - für Klicks mit Strg oder Umschalt. */
+int keyboard_modifiers(void);
+
 /*
  * Eine Taste wurde gedrückt oder losgelassen. Treiber (PS/2, USB) melden
  * Tasten als Scancode aus "Set 1"; extended steht für das Präfix 0xE0.

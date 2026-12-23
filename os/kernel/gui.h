@@ -17,7 +17,7 @@
 
 typedef enum {
     EV_NONE,
-    EV_KEY,                             /* key = Zeichen oder KEY_*, mods */
+    EV_KEY,                             /* key = Zeichen oder KEY_*, mods (die auch bei der Maus) */
     EV_MOUSE_DOWN,                      /* x, y relativ zum Fensterinhalt */
     EV_MOUSE_UP,
     EV_MOUSE_MOVE,                      /* nur bei gedrückter Maustaste */
@@ -33,6 +33,7 @@ typedef struct {
     int key, mods;
     int x, y, buttons;
     int clicks;                         /* EV_MOUSE_DOWN: 2 beim Doppelklick, sonst 1 */
+    int run;                            /* EV_MOUSE_DOWN: der wievielte schnell nacheinander */
 } event_t;
 
 typedef struct window window_t;

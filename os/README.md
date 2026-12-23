@@ -6,7 +6,7 @@ bedient (Symbole, Startmenü, Dateimanager mit Ordnern, Papierkorb,
 Einstellungen),
 Netzwerk, einem eigenen Browser (mit eigener JavaScript-Maschine), Texteditor,
 verschlüsselter Dateiübertragung (SFTP), signierten Updates und eingebautem
-Claude. Kein Linux, kein GRUB, keine fremde Bibliothek: rund 75 000 Zeilen C
+Claude. Kein Linux, kein GRUB, keine fremde Bibliothek: rund 77 000 Zeilen C
 und etwas Assembler.
 
 ![Der Desktop mit eigenem Hintergrundbild, dem Programm „Dateien" und der Bildanzeige](docs/screenshot.png)
@@ -23,7 +23,10 @@ und etwas Assembler.
   Schrift – gezeichnet direkt in den Bildspeicher der Grafikkarte
 - **Dateien verwalten**: ein Dateimanager mit Ordnern zum Öffnen, Anlegen,
   Umbenennen, Kopieren, Verschieben (auch durch Ziehen mit der Maus) und
-  Löschen, mit Papierkorb
+  Löschen – einzeln oder vieles auf einmal –, mit Papierkorb
+- **Eine Zwischenablage für alles**: Ausschneiden, Kopieren und Einfügen mit
+  den gewohnten Tasten, für Dateien und für Text – im Editor, im Browser, im
+  Terminal, im Gespräch mit Claude
 - **Einstellungen** in einem Fenster: Hintergrund (Farbverlauf oder eigenes
   Bild), Ton, Maus, Tastatur, Uhrzeit, Netzwerk, Speicher und Updates
 - **Programme**: Dateien, Browser, Terminal mit Shell (mehrere gleichzeitig),
@@ -270,7 +273,7 @@ Fassungen und zeigen noch deren Fensterrahmen.)
 | Aktion | Maus | Tastatur |
 | --- | --- | --- |
 | Startmenü öffnen | „Start" unten links | Windows-Taste oder Strg+Esc, dann Pfeiltasten und Enter |
-| Programm starten | Doppelklick auf ein Symbol oder im Startmenü anklicken | F1 Terminal, F2 Monitor, F3 Malen, F4 Info, F5 Claude, F6 Editor, F7 Transfer, F8 Browser, F9 Dateien (auch Windows+E), F10 Einstellungen (auch Windows+I); auf dem Desktop: Pfeiltasten und Enter |
+| Programm starten | Doppelklick auf ein Symbol oder im Startmenü anklicken | F1 Terminal, F2 Monitor, F3 Malen, F4 Info, F5 Claude, F6 Editor, F7 Transfer, F8 Browser, F9 Dateien (auch Windows+E), F10 Einstellungen (auch Windows+I); auf dem Desktop: Pfeiltasten und Enter. (Im Editor sucht F3 weiter, in „Dateien" benennt F2 um.) |
 | Fenster wechseln | Fenster oder dessen Knopf in der Taskleiste anklicken | Alt+Tab |
 | Fenster verschieben | an der Titelleiste ziehen | – |
 | Fenstergröße ändern | an einer Kante oder Ecke ziehen | – |
@@ -339,7 +342,27 @@ Malprogramm und die Dialoge haben eine feste Größe. Beim Ziehen zeigt ein Rahm
 Fenster folgt, sobald du loslässt.
 
 Pfeil hoch/runter blättert im Verlauf, Strg+C verwirft die Eingabe,
-Strg+L leert das Terminal.
+Strg+L leert das Terminal. Mit der Maus lässt sich Text markieren (ein
+Doppelklick nimmt das Wort, ein dritter Klick die Zeile); dann kopiert Strg+C
+ihn. Strg+V fügt ein, als hättest du es getippt – aus Zeilenwechseln werden
+Leerzeichen, damit Kopiertes nie von selbst Befehle ausführt.
+
+### Zwischenablage
+
+Strg+X, Strg+C und Strg+V arbeiten in allen Programmen mit derselben
+Zwischenablage. Sie enthält entweder Text oder Dateien – es gilt, was zuletzt
+hineinkam – und ist nach dem Ausschalten leer.
+
+| Wo | Was kopiert wird |
+| --- | --- |
+| Texteditor, mehrzeilige Formularfelder im Browser | was markiert ist |
+| Terminal | was mit der Maus markiert ist |
+| Adresszeile, Suchfelder, Formularfelder, Felder der Dateiübertragung | der ganze Inhalt des Felds – bei Kennwörtern nichts |
+| Claude | die Eingabe; ist sie leer, die letzte Antwort |
+| „Dateien" | die markierten Dateien und Ordner; beim Umbenennen der Name |
+
+Strg+V fügt in einzeiligen Feldern am Ende an, beim Umbenennen an der
+Schreibmarke.
 
 ## Einstellungen
 
@@ -425,7 +448,9 @@ Was er kann:
 - **Schriftgröße** in vier Stufen (Strg und +, − oder 0) und der **Quelltext**
   der Seite (Strg+U)
 - Formulare ausfüllen und absenden: Textfelder, Passwörter, Häkchen,
-  Auswahllisten, mehrzeilige Textfelder (öffnen einen kleinen Editor)
+  Auswahllisten, mehrzeilige Textfelder (öffnen einen kleinen Editor);
+  Einfügen aus der [Zwischenablage](#zwischenablage) geht überall. Text auf
+  der Seite selbst lässt sich noch nicht markieren.
 - sich anmelden: Cookies bleiben erhalten, solange das Fenster offen ist –
   danach sind sie weg, gespeichert wird nichts
 - Steht der Mauszeiger über einem Link, zeigt die Statuszeile, wohin er
@@ -806,7 +831,7 @@ dahin in Etappen.
 
 ## Eigene Dateien
 
-![Das Programm „Dateien" mit dem Menü zu einer Datei](docs/screenshot-dateien.png)
+![Das Programm „Dateien": drei Einträge markiert, dazu das Menü der rechten Maustaste](docs/screenshot-dateien.png)
 
 ### Das Programm „Dateien" und der Papierkorb
 
@@ -823,8 +848,9 @@ sich anklicken. Im schmalen Fenster fehlt die Spalte „Art" zugunsten der Namen
 | neuer Ordner | „Neuer Ordner" | Strg+Umschalt+N |
 | neue Datei | „Neue Datei" | Strg+N |
 | umbenennen | „Umbenennen" | F2 |
+| mehreres markieren | Klick mit Strg (einzeln) oder Umschalt (alles dazwischen); Rahmen ziehen | Umschalt+Pfeiltasten, Strg+A für alles |
 | verschieben | auf einen Ordner ziehen – in der Liste, links oder im Pfad | Strg+X, dort Strg+V |
-| kopieren | Rechtsklick; „Kopie anlegen" kopiert gleich daneben | Strg+C, dort Strg+V |
+| kopieren | mit Strg auf einen Ordner ziehen; Rechtsklick → „Kopie anlegen" kopiert gleich daneben | Strg+C, dort Strg+V |
 | in den Papierkorb | „Löschen" oder dorthin ziehen | Entf |
 | endgültig löschen (mit Rückfrage) | im Papierkorb | Umschalt+Entf |
 | zwischen Dateien und Papierkorb wechseln | links anklicken | Tab |
@@ -842,8 +868,17 @@ gibt es den Namen dort inzwischen wieder, bekommt es eine Nummer
 den 1024 Einträgen, die HelloOS höchstens verwaltet. Der Befehl `rm` geht am
 Papierkorb vorbei.
 
-Mehrere Dateien auf einmal markieren und Dateien in ein anderes Fenster ziehen
-geht noch nicht.
+**Mehreres auf einmal:** Verschieben, Kopieren, Löschen, Zurückholen und Öffnen
+(bis zu acht) gelten allem, was markiert ist; die Statuszeile zählt mit. Einen
+Rahmen ziehst du neben den Namen auf – in den Spalten rechts davon oder unter
+der letzten Zeile –, denn am Namen selbst ziehst du die Datei. Strg+Pfeiltasten
+bewegen nur den Rahmen um die aktuelle Zeile, Strg+Leertaste markiert sie dazu
+oder nimmt sie heraus, Esc hebt alles auf. Geht etwas mit einer Datei nicht,
+macht HelloOS mit den übrigen weiter und sagt am Ende, woran es lag; was sich
+nicht verschieben ließ, bleibt ausgeschnitten.
+
+Dateien in ein anderes Fenster ziehen geht noch nicht – dafür gibt es Strg+X
+und Strg+V.
 
 ### Wo die Dateien liegen
 
@@ -920,7 +955,7 @@ Was **nicht** geht:
 
 ### Texteditor
 
-![Der Texteditor mit einer HTML-Datei](docs/screenshot-editor.png)
+![Der Texteditor mit markierten Zeilen und dem Menü der rechten Maustaste](docs/screenshot-editor.png)
 
 Symbol „Texteditor", F6 oder `edit <datei>` im Terminal. Ohne Dateinamen erscheint
 eine Liste zum Anklicken, durch deren Ordner du blättern kannst; ein neuer Name
@@ -930,14 +965,26 @@ legt eine neue Datei an.
 | --- | --- |
 | Strg+S | speichern (und auf dem Stick sichern) |
 | Strg+O | andere Datei öffnen |
-| Pfeile, Pos1, Ende, Bild auf/ab | bewegen; Strg+Pos1 / Strg+Ende: Anfang / Ende der Datei |
-| Tab | bis zur nächsten Vierer-Spalte einrücken |
+| Strg+Z / Strg+Y | rückgängig / wiederholen (auch Strg+Umschalt+Z) |
+| Strg+X, Strg+C, Strg+V | ausschneiden, kopieren, einfügen |
+| Strg+A | alles markieren |
+| Strg+F | suchen, ohne Rücksicht auf Groß- und Kleinschreibung; Enter oder F3 weiter, mit Umschalt zurück |
+| Pfeile, Pos1, Ende, Bild auf/ab | bewegen; mit Strg wortweise bzw. zum Anfang / Ende der Datei; mit Umschalt markieren |
+| Rücktaste, Entf | löschen; mit Strg ein ganzes Wort |
+| Tab | bis zur nächsten Vierer-Spalte einrücken; sind mehrere Zeilen markiert, alle – mit Umschalt wieder zurück |
 | Alt+F4 oder ✕ | schließen – bei ungesicherten Änderungen mit Rückfrage |
+
+Mit der Maus markierst du durch Ziehen (am Rand rollt der Text mit), ein
+Doppelklick nimmt das Wort, ein dritter Klick oder einer auf die Zeilennummer
+die ganze Zeile, ein Klick mit Umschalt alles bis dorthin. Ein Rechtsklick
+öffnet ein Menü mit denselben Befehlen. Rückgängig machen lässt sich jede
+Änderung seit dem Öffnen, auch über das Speichern hinweg; erst wenn der Verlauf
+16 MB übersteigt, fallen die ältesten Schritte weg.
 
 Neue Zeilen übernehmen die Einrückung der vorigen, lange Zeilen werden nicht
 umbrochen (der Ausschnitt wandert mit), Windows-Zeilenenden bleiben erhalten.
-Es fehlen: Markieren, Kopieren und Einfügen, Suchen, Rückgängig sowie
-farbige Hervorhebung. Darstellen kann die Schrift nur lateinische Zeichen.
+Es fehlen: Suchen und Ersetzen sowie farbige Hervorhebung. Darstellen kann die
+Schrift nur lateinische Zeichen.
 
 ### Wofür das taugt – und wofür nicht
 
@@ -1232,7 +1279,8 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `kernel/icons.c` | die Symbole, aus Formen in jeder Größe gezeichnet |
 | `kernel/explorer.c`, `kernel/viewer.c`, `kernel/filetype.c` | Dateimanager, Bildanzeige; welche Datei mit welchem Programm aufgeht |
 | `kernel/terminal.c`, `kernel/shell.c` | Terminalfenster und Kommandozeile |
-| `kernel/editor.c`, `kernel/textedit.c`, `kernel/transfer.c` | Texteditor und sein Textfeld, Fenster zur Dateiübertragung |
+| `kernel/editor.c`, `kernel/textedit.c`, `kernel/transfer.c` | Texteditor und sein Textfeld (Markieren, Verlauf, Suchen), Fenster zur Dateiübertragung |
+| `kernel/clipboard.c` | die gemeinsame Zwischenablage für Text und Dateien |
 | `kernel/sound.c` | Ton: Treiber für Intel HD Audio, Mischer, errechnete Systemklänge |
 | `kernel/sysmon.c`, `kernel/paint.c`, `kernel/about.c` | Systemmonitor, Malprogramm, Dialoge |
 | `tools/mkimage.py` | baut das Disk-Image (GPT, FAT32) |
@@ -1245,6 +1293,7 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `tests/web_test.c` | Web-Adressen und Seitenaufbau prüfen (Text, Tabellen, Kästen neben dem Text, Spalten und Raster, HTML5), auch mit beschädigten Seiten |
 | `tests/fs_test.c` | eigene Dateien prüfen, bis hinunter zum FAT32-Dateisystem: Ordner, Pfade, umbenennen, verschieben, kopieren, Papierkorb, voller oder widerspenstiger Datenträger, Abbruch mittendrin; dazu zufällige Folgen von Aktionen |
 | `tests/settings_test.c` | Einstellungen prüfen: sichern und laden, von Hand veränderte oder beschädigte Dateien, Hintergrundbild; Uhrzeit und Sommerzeit bis 2099 gegen die C-Bibliothek |
+| `tests/textedit_test.c` | Textfeld und Zwischenablage prüfen: Markieren, Einfügen, Suchen, Maus; zufällige Eingaben, bei denen Rückgängig jede frühere Fassung wiederbringen muss, auch bei knappem Speicher |
 | `tests/block_test.c` | Schreibsperre für interne Platten prüfen |
 | `tests/heap_test.c` | Kernel-Heap prüfen: zufälliges Anfordern und Freigeben, Verkettungen, voller Speicher |
 | `tests/js_test.c`, `tests/js/*.js`, `tests/js_oracle.js` | JavaScript-Maschine prüfen (auch mit ständiger Speicherbereinigung und mit verstümmelten Skripten); die Erwartungen prüft Node.js gegen, wenn es installiert ist |
@@ -1268,11 +1317,11 @@ gehalten. Naheliegende nächste Schritte:
 
 - Claudes Antworten Wort für Wort anzeigen (Streaming), Gespräche speichern
 - in der Dateiübertragung: ganze Ordner übertragen, Anmeldung mit Schlüsseldatei
-- im Editor: Markieren, Kopieren und Einfügen, Suchen, Rückgängig
+- im Editor: Suchen und Ersetzen, farbige Hervorhebung; im Browser Text auf der Seite markieren
 - weitere Netzwerkkarten (Realtek), WLAN
 - User-Modus (Ring 3) mit Systemaufrufen und getrennten Adressräumen
 - Programme aus Dateien laden (ELF), mehrere Prozessorkerne
-- in „Dateien": mehrere Dateien zugleich markieren, Dateien in andere Fenster ziehen, suchen
+- in „Dateien": Dateien in andere Fenster ziehen, suchen, Rückgängig
 - Symbole auf dem Desktop verschieben, eigene Dateien dort ablegen
 - im Browser: Rollbereiche in der Seite (`overflow: auto`), Schatten, Durchsichtigkeit ganzer Elemente, Bewegung; WebP- und SVG-Bilder; Tabs
 - JavaScript: Zeichenflächen (Canvas); Ziehen mit der Maus; eine Schutzwand zwischen Skripten und System (dafür braucht es den User-Modus)
