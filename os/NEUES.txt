@@ -1,7 +1,11 @@
+HelloOS 0.33
+- Dateien, deren Name mit einem Punkt beginnt (.htaccess, .env), sind jetzt Dateien wie alle anderen: anlegen, bearbeiten, hoch- und herunterladen.
+- Dateiübertragung: Auf dem Server löschst du auch volle Ordner. Vorher steht da, wie viele Dateien damit endgültig weg sind. Im Terminal: sftp, dann rm.
+- Noch nicht möglich: Text auf Webseiten markieren. Windows-Programme laufen nicht.
+
 HelloOS 0.32
 - Texteditor in Farbe: Schlüsselwörter, Texte, Zahlen, Kommentare und HTML-Tags heben sich voneinander ab - in HTML, CSS, JavaScript, PHP, Python, C, SQL, JSON, Markdown und weiteren. Die Sprache erkennt er an der Endung des Dateinamens.
 - Dateiübertragung: ganze Ordner hoch- und herunterladen, mit den Knöpfen oder durch Ziehen, auch direkt auf einen Ordner des Servers. Gibt es am Ziel schon etwas, wählst du einmal für alle: ersetzen, überspringen oder abbrechen. Abbrechen geht auch mittendrin. Im Terminal: sftp, dann get und put.
-- Noch nicht möglich: Text auf Webseiten markieren. Dateien, deren Name mit einem Punkt beginnt (.htaccess), kommen nur unter anderem Namen vom Server. Windows-Programme laufen nicht.
 
 HelloOS 0.31
 - Texteditor: Suchen und Ersetzen mit Strg+H, einzeln oder alles auf einmal - Strg+Z nimmt auch das zurück.

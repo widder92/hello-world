@@ -65,7 +65,7 @@ expect "Multitasking gestartet" 30
 expect "helloos> " 30
 
 printf 'info\nmem\ndate\n' >&3
-expect "HelloOS 0.32 (x86-64, UEFI"
+expect "HelloOS 0.33 (x86-64, UEFI"
 expect "Speicherkarte der Firmware"
 
 printf 'write test.txt Hallo Welt\nappend test.txt Zeile zwei\ncat test.txt\nls\n' >&3
@@ -129,7 +129,7 @@ expect "Kopiert nach /Urlaub/neu.txt"
 expect "Verschoben nach /neu.txt"
 expect "<Ordner>  Urlaub/"
 expect "3 Datei(en), 1 Ordner, gesichert auf dem Datenträger"
-printf 'rm Urlaub\nmv Urlaub "Urlaub/Alte Listen"\ncat Urlaub\n' >&3
+printf 'write .htaccess Options -Indexes\nrm Urlaub\nmv Urlaub "Urlaub/Alte Listen"\ncat Urlaub\n' >&3
 expect "Der Ordner ist nicht leer"
 expect "Verschieben geht nicht"
 expect "Urlaub ist ein Ordner"
@@ -153,9 +153,10 @@ fi
 echo "Starte HelloOS ein zweites Mal ..."
 exec 3>&-
 start_qemu "$@"
-expect "Dateien: 3 vom USB-Stick geladen" 120
-printf 'cat bleibt.txt\npapierkorb zurück weg.txt\ncat weg.txt\n' >&3
+expect "Dateien: 4 vom USB-Stick geladen" 120
+printf 'cat bleibt.txt\ncat .htaccess\npapierkorb zurück weg.txt\ncat weg.txt\n' >&3
 expect "^dauerhaft gespeichert"
+expect "^Options -Indexes"
 expect "^doch noch gebraucht"
 printf 'cat "urlaub/alte listen/packen.txt"\npapierkorb zurück Kram\ncat Kram/zettel.txt\nkeymap\n' >&3
 expect "^Zelt und Kocher"

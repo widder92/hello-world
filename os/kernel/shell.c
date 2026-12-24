@@ -1005,9 +1005,9 @@ static bool sftp_watch(void *ctx, const tree_t *t)
         view->before = t->bytes_done;
         view->open = t->files > 1 && !item->folder;
         if (view->open)
-            kprintf("  %s", t->upload ? item->there : item->here);
+            kprintf("  %s", item->here && !t->upload ? item->here : item->there);
     }
-    if (item && item->size >= 512 * 1024) {     /* kleine Dateien sind sofort fertig */
+    if (item && !t->deleting && item->size >= 512 * 1024) {     /* kleine Dateien sind sofort fertig */
         const int percent = (int)((t->bytes_done - view->before) * 100 / item->size);
         for (; view->percent + 25 <= percent; view->open = true) {
             view->percent += 25;
@@ -1072,6 +1072,57 @@ static const char *base_name(const char *path)
     return base;
 }
 
+/*
+ * Löscht etwas auf dem Server: eine Datei gleich, einen Ordner mit allem darin
+ * erst nach einer Rückfrage.
+ */
+static void sftp_delete(sftp_t *s, const char *cwd, char *path, size_t path_size)
+{
+    tree_t t;
+    sftp_view_t view = { 0 };
+    sftp_entry_t info;
+    char text[1000], meaning[500];
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/')
+        path[--len] = '\0';
+    if (!sftp_lstat(s, path, &info) || (!info.directory && !sftp_remove(s, path))) {
+        kprintf("Fehler: %s\n", sftp_error(s));
+        return;
+    }
+    if (!info.directory)
+        return;
+
+    /* Der wahre Pfad: Hinter "x/.." oder "." steckt vielleicht der Ordner, in dem man gerade ist. */
+    if (!sftp_realpath(s, path, text, sizeof(text))) {
+        kprintf("Fehler: %s\n", sftp_error(s));
+        return;
+    }
+    strlcpy(path, text, path_size);
+    len = strcmp(path, "/") ? strlen(path) : 0;
+    if (strlen(cwd) >= len && memcmp(cwd, path, len) == 0 && (!cwd[len] || cwd[len] == '/' || !len)) {
+        kprintf("In diesem Ordner bist du gerade - geh erst mit cd heraus.\n");
+        return;
+    }
+    if (!tree_plan_delete(&t, s, path, sftp_watch, &view, text, sizeof(text))) {
+        kprintf("Fehler: %s\n", text);
+        tree_free(&t);
+        return;
+    }
+    tree_delete_question(&t, text, sizeof(text), meaning, sizeof(meaning));
+    kprintf("%s\n%s (j/n) ", text, meaning);
+    if (yes_no()) {
+        tree_delete(&t, s, sftp_watch, &view);
+        const bool good = tree_delete_result(&t, text, sizeof(text));
+        if (view.open)
+            kprintf("\n");
+        if (!good)
+            console_set_color(COLOR_YELLOW);
+        kprintf("%s\n", text);
+        console_set_color(COLOR_DEFAULT);
+    }
+    tree_free(&t);
+}
+
 static void sftp_command(shell_t *sh, sftp_t *s, char *cwd, size_t cwd_size, char *line)
 {
     char path[1024], other[1024], own[FS_PATH_MAX + 1];
@@ -1083,7 +1134,7 @@ static void sftp_command(shell_t *sh, sftp_t *s, char *cwd, size_t cwd_size, cha
     } else if (strcmp(command, "ls") == 0 || strcmp(command, "dir") == 0) {
         sftp_entry_t *entries;
         int count;
-        sftp_join(cwd, rest, path, sizeof(path));
+        sftp_join(cwd, last_token(&rest), path, sizeof(path));
         if (!sftp_list(s, path, &entries, &count)) {
             kprintf("Fehler: %s\n", sftp_error(s));
             return;
@@ -1099,7 +1150,7 @@ static void sftp_command(shell_t *sh, sftp_t *s, char *cwd, size_t cwd_size, cha
     } else if (strcmp(command, "cd") == 0) {
         sftp_entry_t *entries;
         int count;
-        sftp_join(cwd, *rest ? rest : ".", path, sizeof(path));
+        sftp_join(cwd, last_token(&rest), path, sizeof(path));
         /* Nur wechseln, wenn sich das Ziel wirklich auflisten lässt. */
         if (!sftp_realpath(s, path, other, sizeof(other)) ||
             !sftp_list(s, other, &entries, &count)) {
@@ -1138,15 +1189,15 @@ static void sftp_command(shell_t *sh, sftp_t *s, char *cwd, size_t cwd_size, cha
         sftp_exchange(s, true, own, "", cwd, name);
     } else if (strcmp(command, "rm") == 0 || strcmp(command, "mkdir") == 0 ||
                strcmp(command, "rmdir") == 0) {
-        if (!*rest) {
+        const char *name = last_token(&rest);
+        if (!*name) {
             kprintf("Aufruf: %s <name>\n", command);
             return;
         }
-        sftp_join(cwd, rest, path, sizeof(path));
-        bool ok = command[0] == 'm' ? sftp_mkdir(s, path)
-                : command[1] == 'm' && command[2] == 'd' ? sftp_rmdir(s, path)
-                : sftp_remove(s, path);
-        if (!ok)
+        sftp_join(cwd, name, path, sizeof(path));
+        if (strcmp(command, "rm") == 0)
+            sftp_delete(s, cwd, path, sizeof(path));
+        else if (!(command[0] == 'm' ? sftp_mkdir(s, path) : sftp_rmdir(s, path)))
             kprintf("Fehler: %s\n", sftp_error(s));
     } else if (strcmp(command, "mv") == 0) {
         char *from = next_token(&rest);
@@ -1155,7 +1206,7 @@ static void sftp_command(shell_t *sh, sftp_t *s, char *cwd, size_t cwd_size, cha
             return;
         }
         sftp_join(cwd, from, path, sizeof(path));
-        sftp_join(cwd, rest, other, sizeof(other));
+        sftp_join(cwd, last_token(&rest), other, sizeof(other));
         if (!sftp_rename(s, path, other))
             kprintf("Fehler: %s\n", sftp_error(s));
     } else if (strcmp(command, "lls") == 0) {
@@ -1168,12 +1219,12 @@ static void sftp_command(shell_t *sh, sftp_t *s, char *cwd, size_t cwd_size, cha
                 "  cd <ordner>, pwd       Ordner wechseln, anzeigen\n"
                 "  get <name> [neu]       Datei oder ganzen Ordner holen\n"
                 "  put <name> [neu]       eigene Datei oder Ordner auf den Server legen\n"
-                "  rm <datei>             Datei löschen\n"
+                "  rm <name>              Datei löschen; Ordner mit allem darin nach Rückfrage\n"
                 "  mkdir / rmdir <ordner> Ordner anlegen / leeren Ordner löschen\n"
                 "  mv <alt> <neu>         umbenennen\n"
                 "  lls, lcd <ordner>      eigene Dateien auflisten, eigenen Ordner wechseln\n"
                 "  ende                   Verbindung trennen\n"
-                "Strg+C bricht eine Übertragung ab.\n");
+                "Strg+C bricht ab, was gerade läuft. Namen mit Leerzeichen stehen in \"...\".\n");
     }
 }
 

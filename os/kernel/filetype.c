@@ -11,10 +11,13 @@ static const file_type_t types[] = {
     TEXT("css", "Stylesheet"), TEXT("js", "Skript"), TEXT("py", "Skript"), TEXT("sh", "Skript"),
     TEXT("json", "Daten"), TEXT("xml", "Daten"), TEXT("svg", "Daten"),
     TEXT("ini", "Einstellungen"), TEXT("conf", "Einstellungen"), TEXT("yml", "Einstellungen"),
+    TEXT("htaccess", "Einstellungen"),
     TEXT("c", "Quelltext"), TEXT("h", "Quelltext"), TEXT("sql", "Quelltext"),
     { "pdf", "PDF", ICON_FILE, NULL }, { "zip", "Archiv", ICON_FILE, NULL },
 };
 static const file_type_t unknown = { "", "Datei", ICON_FILE, NULL };
+/* ".htaccess", ".gitignore", ".env": Der Punkt am Anfang ist kein Anfang einer Endung. */
+static const file_type_t dot_file = TEXT("", "Einstellungen");
 const file_type_t file_type_folder = { "", "Ordner", ICON_FOLDER, NULL };
 
 static char lower(char c)
@@ -38,7 +41,7 @@ const file_type_t *file_type(const char *name)
         if (!*a && !*b)
             return &types[i];
     }
-    return &unknown;
+    return name[0] == '.' && !extension ? &dot_file : &unknown;
 }
 
 bool file_is_picture(const char *name)

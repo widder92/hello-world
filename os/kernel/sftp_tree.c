@@ -67,14 +67,14 @@ static bool add(tree_t *t, const char *here, const char *there, int parent, bool
     }
     tree_item_t *item = &t->items[t->count];
     memset(item, 0, sizeof(*item));
-    item->here = copy(here);
+    item->here = here ? copy(here) : NULL;
     item->there = copy(there);
     item->parent = parent;
     item->folder = folder;
     item->exists = exists;
     item->size = folder ? 0 : size;
     t->count++;                         /* auch halb: tree_free() räumt es weg */
-    if (!item->here || !item->there)
+    if ((here && !item->here) || !item->there)
         return false;
     t->fresh += !exists;
     if (!folder) {
@@ -117,6 +117,8 @@ static bool add_remote(tree_t *t, const sftp_entry_t *e, const char *name, const
     char here[FS_PATH_MAX];
     if (e->special) {
         leave_out(t, name, "das ist weder Datei noch Ordner");
+    } else if (fs_is_litter(name)) {
+        leave_out(t, name, "eine Hilfsdatei von macOS");
     } else if (!fs_valid_name(name)) {
         leave_out(t, name, "so darf hier nichts heißen");
     } else if (!fs_join(folder, name, here)) {
@@ -433,6 +435,75 @@ void tree_run(tree_t *t, sftp_t *s, bool replace, tree_watch_t watch, void *ctx)
     t->cancelled = false;               /* zu spät: Es war schon alles fertig */
 }
 
+/* --- Löschen ------------------------------------------------------------------------------------ */
+
+static bool expand_doomed(const work_t *w, int index)
+{
+    tree_t *t = w->t;
+    char there[1024];
+    sftp_entry_t *entries;
+    int count;
+    if (!sftp_list(w->s, t->items[index].there, &entries, &count)) {
+        /* Ist er leer, geht er trotzdem weg; sonst scheitert er später. */
+        leave_out(t, fs_base_name(t->items[index].there), sftp_error(w->s));
+        return sftp_alive(w->s);
+    }
+    bool ok = true;
+    for (int i = 0; ok && i < count; i++) {
+        const sftp_entry_t *e = &entries[i];
+        sftp_join(t->items[index].there, e->name, there, sizeof(there));
+        if (strlen(there) + 1 == sizeof(there))
+            leave_out(t, e->name, fs_error_text(FS_ERR_LONG));
+        else
+            ok = add(t, NULL, there, index, e->directory && !e->link, true, e->link ? 0 : e->size);
+    }
+    kfree(entries);
+    return ok;
+}
+
+bool tree_plan_delete(tree_t *t, sftp_t *s, const char *path, tree_watch_t watch, void *ctx,
+                      char *error, size_t error_size)
+{
+    const work_t w = { t, s, watch, ctx };
+    sftp_entry_t info;
+    memset(t, 0, sizeof(*t));
+    t->deleting = true;
+    if (!sftp_lstat(s, path, &info)) {
+        ksnprintf(error, error_size, "%s: %s", fs_base_name(path), sftp_error(s));
+        return false;
+    }
+    t->link = info.link;
+    bool ok = add(t, NULL, path, -1, info.directory, true, info.link ? 0 : info.size);
+    for (int i = 0; ok && i < t->count && go_on(&w); i++)
+        ok = !t->items[i].folder || expand_doomed(&w, i);
+    if (!ok || t->cancelled)
+        strlcpy(error, t->cancelled ? "Abgebrochen" : !sftp_alive(s) ? sftp_error(s)
+                                                    : "Nicht genug Speicher", error_size);
+    return ok && !t->cancelled;
+}
+
+void tree_delete(tree_t *t, sftp_t *s, tree_watch_t watch, void *ctx)
+{
+    const work_t w = { t, s, watch, ctx };
+    /* Von hinten: So ist jeder Ordner leer, wenn er an die Reihe kommt. */
+    for (int i = t->count - 1; i >= 0 && !t->stopped; i--) {
+        tree_item_t *item = &t->items[i];
+        t->now = item;
+        if (!go_on(&w))
+            return;
+        if (!item->failed) {
+            item->failed = !(item->folder ? sftp_rmdir(s, item->there) : sftp_remove(s, item->there));
+            if (item->failed)
+                problem(t, sftp_error(s));
+        }
+        if (item->failed && item->parent >= 0)
+            t->items[item->parent].failed = true;       /* der Ordner wird nicht mehr leer */
+        t->failed += item->failed;
+        t->done += !item->failed;
+        t->stopped = !sftp_alive(s);
+    }
+}
+
 /* --- Meldungen --------------------------------------------------------------------------------- */
 
 void tree_conflicts(const tree_t *t, char *out, size_t size)
@@ -508,4 +579,57 @@ bool tree_result(const tree_t *t, char *out, size_t size)
     else if (t->unsaved)
         ksnprintf(out + n, size - (size_t)n, " - aber nur im Arbeitsspeicher, kein Datenträger");
     return missing == 0 && !t->unsaved;
+}
+
+/* "8 Dateien und 1 Ordner" - ohne den Ordner, um den es geht */
+static void contents(const tree_t *t, char *out, size_t size)
+{
+    const int files = t->files, folders = t->count - t->files - 1;
+    int n = 0;
+    out[0] = '\0';
+    if (files > 0)
+        n = ksnprintf(out, size, "%d %s", files, files == 1 ? "Datei" : "Dateien");
+    if (folders > 0)
+        ksnprintf(out + n, size - (size_t)n, "%s%d Ordner", n ? " und " : "", folders);
+}
+
+void tree_delete_question(const tree_t *t, char *what, size_t what_size, char *meaning,
+                          size_t meaning_size)
+{
+    char inside[64], amount[32];
+    const tree_item_t *root = &t->items[0];
+    ksnprintf(what, what_size, "%s %s auf dem Server löschen?",
+              t->link ? "Verknüpfung" : root->folder ? "Ordner" : "Datei", fs_base_name(root->there));
+    contents(t, inside, sizeof(inside));
+    format_bytes(t->bytes, amount, sizeof(amount));
+    if (t->link)
+        strlcpy(meaning, "Worauf sie zeigt, bleibt erhalten.", meaning_size);
+    else if (!root->folder)
+        strlcpy(meaning, "Das lässt sich nicht rückgängig machen.", meaning_size);
+    else if (t->count > 1)
+        ksnprintf(meaning, meaning_size, "%s darin %s damit endgültig weg (%s).%s%s", inside,
+                  t->count == 2 ? "ist" : "sind", amount, t->left_out ? " Nicht ganz zu sehen - " : "",
+                  t->left_out_why);
+    else
+        ksnprintf(meaning, meaning_size, t->left_out ? "Was darin ist, ließ sich nicht nachsehen - %s"
+                                                     : "Er ist leer.", t->left_out_why);
+}
+
+bool tree_delete_result(const tree_t *t, char *out, size_t size)
+{
+    const char *name = fs_base_name(t->items[0].there);
+    char inside[64];
+    if (t->count == 1 && (t->cancelled || t->failed))
+        strlcpy(out, t->cancelled ? "Abgebrochen" : t->failed_why, size);
+    else if (t->cancelled)
+        ksnprintf(out, size, "Abgebrochen - %d von %d gelöscht", t->done, t->count);
+    else if (t->failed)
+        ksnprintf(out, size, "%d von %d gelöscht, %d nicht - %s", t->done, t->count,
+                  t->count - t->done, t->failed_why);
+    else {
+        contents(t, inside, sizeof(inside));
+        ksnprintf(out, size, t->count > 1 ? "%s auf dem Server gelöscht, darin %s"
+                                          : "%s auf dem Server gelöscht", name, inside);
+    }
+    return !t->cancelled && !t->failed;
 }

@@ -1,11 +1,12 @@
 /*
- * Test für das Übertragen ganzer Ordner (sftp_tree.c, sftp.c) auf dem
- * Entwicklungsrechner. Die Gegenseite ist ein kleiner SFTP-Server im
+ * Test für das Übertragen und Löschen ganzer Ordner (sftp_tree.c, sftp.c) auf
+ * dem Entwicklungsrechner. Die Gegenseite ist ein kleiner SFTP-Server im
  * Arbeitsspeicher, der das echte Protokoll spricht - und der auf Wunsch voll
  * ist, etwas verbietet oder mittendrin die Verbindung verliert.
  *
  * Geprüft wird vor allem, dass bei jedem Abbruch und jedem Fehler, wo immer er
- * kommt, nichts Halbes liegen bleibt.
+ * kommt, nichts Halbes liegen bleibt - und dass beim Löschen nichts verschwindet,
+ * was nicht in dem Ordner liegt.
  */
 #include <stdarg.h>
 #include <stdio.h>
@@ -335,11 +336,18 @@ static void handle_request(const uint8_t *p)
         break;
     }
     case 13: case 15: {
-        node_t *own = raw_node(text);
+        /* Verknüpfungen im Pfad zählen, nur die letzte nicht: Wer einer folgt, löscht am Ziel. */
+        char *slash = strrchr(text, '/');
+        *slash = '\0';
+        const node_t *folder = node(*text ? text : "/");
+        snprintf(other, sizeof(other), "%s/%s", folder && folder->path[1] ? folder->path : "", slash + 1);
+        node_t *own = folder ? raw_node(other) : NULL;
         bool empty = true;
         for (int i = 0; i < NODES; i++)
-            empty = empty && !(own && child(&nodes[i], text));
-        if (own && own->folder == (type == 15) && empty) {
+            empty = empty && !(own && child(&nodes[i], other));
+        if (own && folder->locked) {
+            put_status(3);
+        } else if (own && own->folder == (type == 15) && empty) {
             remove_node(own);
             put_status(0);
         } else {
@@ -362,7 +370,9 @@ static void handle_request(const uint8_t *p)
         }
         break;
     }
-    case 17:
+    case 7: case 17:
+        if (type == 7)
+            n = raw_node(text);         /* die Verknüpfung selbst */
         if (n) {
             put8(105);
             answer_len += 4;
@@ -607,6 +617,7 @@ static void test_odd_names(void)
     own_clear();
     website();
     server_file("/web/seite/.htaccess", "x");
+    server_file("/web/seite/._a.txt", "x");
     server_file("/web/seite/a:b", "x");
     server_file("/web/seite/INDEX.html", "zweimal");
     server_file("/web/seite/a\\b", "x");
@@ -627,23 +638,25 @@ static void test_odd_names(void)
     }
     sftp_t *s = link_up();
     CHECK(run(s, false, "seite\n", "", "/web", NULL, KEEP, &t) == 0);
-    /* .htaccess, a:b, doppelt, a\b, kreis, leitung, riesig, geheim, zu tief */
+    /* ._a.txt, a:b, doppelt, a\b, kreis, leitung, riesig, geheim, zu tief */
     CHECK(t.left_out == 9);
-    CHECK(t.failed == 2 && t.done == 4);        /* zu.txt, kaputt */
-    CHECK(strstr(note, "4 von 6 Dateien geholt, 11 nicht - ") == note);
-    CHECK(strstr(note, "; .htaccess: so darf hier nichts heißen; ") && strlen(note) < sizeof(note) - 1);
+    CHECK(t.failed == 2 && t.done == 5);        /* zu.txt, kaputt */
+    CHECK(strstr(note, "5 von 7 Dateien geholt, 11 nicht - ") == note);
+    CHECK(strstr(note, "; ._a.txt: eine Hilfsdatei von macOS; a:b: so darf hier nichts heißen; ") && strlen(note) < sizeof(note) - 1);
     CHECK(own_is("seite/zeiger.txt", "eins") && own_is("seite/bilder/alt/b.png", "BB"));
     CHECK(!fs_find("seite/kreis") && !fs_find("seite/leitung") && !fs_find("seite/riesig.iso") &&
-          !fs_find("seite/.htaccess") && fs_is_folder("seite/geheim") && !fs_find("seite/zu.txt"));
+          own_is("seite/.htaccess", "x") && fs_is_folder("seite/geheim") && !fs_find("seite/zu.txt"));
     CHECK(own_is("seite/index.html", "<h1>Start</h1>") || own_is("seite/index.html", "zweimal"));
 
-    CHECK(run(s, false, ".htaccess\n", "", "/web/seite", NULL, KEEP, NULL) == -1);
-    SAYS(refusal, ".htaccess: so darf hier nichts heißen");
+    CHECK(run(s, false, "a:b\n", "", "/web/seite", NULL, KEEP, NULL) == -1);
+    SAYS(refusal, "a:b: so darf hier nichts heißen");
     CHECK(run(s, false, "a\\b\n", "seite", "/web/seite", NULL, KEEP, NULL) == -1);
     SAYS(refusal, "a\\b: so darf hier nichts heißen");
     CHECK(run(s, false, "..\n", "seite", "/web/seite", NULL, KEEP, NULL) == -1);
-    CHECK(run(s, false, ".htaccess\n", "", "/web/seite", "htaccess.txt", KEEP, NULL) == 1);
-    CHECK(own_is("htaccess.txt", "x"));
+    CHECK(run(s, false, "a:b\n", "", "/web/seite", "a-b.txt", KEEP, NULL) == 1);
+    CHECK(own_is("a-b.txt", "x"));
+    CHECK(run(s, true, "seite/.htaccess\n", NULL, "/web", NULL, KEEP, NULL) == 1);
+    CHECK(server_is("/web/.htaccess", "x"));
     /* Wer eine Verknüpfung selbst auswählt, meint, worauf sie zeigt. */
     CHECK(run(s, false, "kreis\n", "", "/web/seite", NULL, KEEP, NULL) == 0);
     CHECK(own_is("kreis/bilder/a.png", "AAAA") && !fs_find("kreis/kreis"));
@@ -867,7 +880,219 @@ static void test_interruptions(void)
     free(big[1]);
 }
 
-/* Zufällige Bäume: herunterladen, woanders hochladen, vergleichen */
+/* --- Löschen --- */
+
+static char meaning[500];
+static void (*meanwhile)(void);         /* passiert auf dem Server nach der Rückfrage */
+
+/* 1: alles weg, 0: nicht alles, -1: ging gar nicht (refusal) */
+static int delete(sftp_t *s, const char *path, tree_t *seen)
+{
+    tree_t t;
+    int result = -1;
+    *note = *refusal = *question = *meaning = '\0';
+    if (tree_plan_delete(&t, s, path, watch, NULL, refusal, sizeof(refusal))) {
+        tree_delete_question(&t, question, sizeof(question), meaning, sizeof(meaning));
+        if (meanwhile)
+            meanwhile();
+        tree_delete(&t, s, watch, NULL);
+        result = tree_delete_result(&t, note, sizeof(note));
+        CHECK(*note && *question && *meaning && strlen(note) < sizeof(note));
+        CHECK(t.done + t.failed == t.count || t.cancelled || t.stopped);
+    } else {
+        CHECK(*refusal);
+    }
+    if (seen)
+        *seen = t;
+    tree_free(&t);
+    if (sftp_alive(s)) {
+        CHECK(out_at == out_len && in_len == 0);
+        for (int i = 0; i < 16; i++)
+            CHECK(!handles[i].open);
+    }
+    return result;
+}
+
+/* Alles auf dem Server, was nicht in diesem Ordner liegt und nicht er selbst ist */
+static unsigned long outside(const char *folder)
+{
+    const size_t len = strlen(folder);
+    unsigned long sum = 0;
+    for (int i = 0; i < NODES; i++) {
+        const node_t *n = &nodes[i];
+        if (!n->used || (strncmp(n->path, folder, len) == 0 && (!n->path[len] || n->path[len] == '/')))
+            continue;
+        unsigned long h = 5381;
+        for (const char *p = n->path; *p; p++)
+            h = h * 33 + (unsigned char)*p;
+        for (size_t k = 0; k < n->size; k++)
+            h = h * 33 + (unsigned char)n->data[k];
+        sum += h;
+    }
+    return sum;
+}
+static int inside(const char *folder)   /* so viel liegt noch darin */
+{
+    int n = 0;
+    for (int i = 0; i < NODES; i++)
+        n += nodes[i].used && strncmp(nodes[i].path, folder, strlen(folder)) == 0 &&
+             nodes[i].path[strlen(folder)] == '/';
+    return n;
+}
+
+/* Alles, was in einem Ordner liegen kann, auch Wege hinaus */
+static void crowded_folder(void)
+{
+    website();
+    server_folder("/web/weg");
+    server_file("/web/weg/.htaccess", "Deny");
+    server_file("/web/weg/a:b", "1");
+    server_file("/web/weg/a\\b", "1");
+    server_file("/web/weg/._a", "1");
+    server_folder("/web/weg/tief");
+    server_folder("/web/weg/tief/er");
+    server_file("/web/weg/tief/er/index.html", "nicht das andere");
+    server_link("/web/weg/tief/kreis", "/web/weg");
+    server_link("/web/weg/hinaus", "/web/seite");
+    server_link("/web/weg/hoch", "/");
+    server_link("/web/weg/datei", "/web/einzeln.txt");
+    server_link("/web/weg/kaputt", "/nirgends");
+    put_node("/web/weg/leitung", false, NULL, 0)->special = true;
+    server_file("/web/wegweiser.txt", "heißt nur ähnlich");
+}
+
+static void lock_deep(void) { raw_node("/web/weg/tief/er")->locked = true; }
+static void lock_top(void) { raw_node("/web/weg")->locked = true; }
+static void newcomer(void) { server_file("/web/weg/tief/neu.txt", "gerade gekommen"); }
+
+static void test_delete(void)
+{
+    tree_t t;
+    own_clear();
+    own_file("eigene.txt", "bleibt");
+    crowded_folder();
+    sftp_t *s = link_up();
+    unsigned long rest = outside("/web/weg");
+
+    CHECK(delete(s, "/web/weg", &t) == 1);
+    SAYS(question, "Ordner weg auf dem Server löschen?");
+    SAYS(meaning, "11 Dateien und 2 Ordner darin sind damit endgültig weg (23 Bytes).");
+    SAYS(note, "weg auf dem Server gelöscht, darin 11 Dateien und 2 Ordner");
+    CHECK(t.count == 14 && t.done == 14 && !t.failed && !t.left_out);
+    CHECK(!raw_node("/web/weg") && inside("/web/weg") == 0 && outside("/web/weg") == rest);
+
+    /* Eine Verknüpfung mit einem vollen Ordner: Nur sie verschwindet. */
+    server_link("/web/zeiger", "/web/seite");
+    rest = outside("/web/zeiger");
+    CHECK(delete(s, "/web/zeiger", &t) == 1 && t.count == 1);
+    SAYS(question, "Verknüpfung zeiger auf dem Server löschen?");
+    SAYS(meaning, "Worauf sie zeigt, bleibt erhalten.");
+    SAYS(note, "zeiger auf dem Server gelöscht");
+    CHECK(!raw_node("/web/zeiger") && outside("/web/zeiger") == rest);
+
+    /* Eine Datei, ein leerer Ordner, einer mit genau einer Datei, einer mit genau einem Ordner */
+    CHECK(delete(s, "/web/einzeln.txt", NULL) == 1);
+    SAYS(question, "Datei einzeln.txt auf dem Server löschen?");
+    SAYS(meaning, "Das lässt sich nicht rückgängig machen.");
+    CHECK(delete(s, "/web/seite/leer", NULL) == 1);
+    SAYS(meaning, "Er ist leer.");
+    SAYS(note, "leer auf dem Server gelöscht");
+    CHECK(delete(s, "/web/seite/bilder/alt", NULL) == 1);
+    SAYS(meaning, "1 Datei darin ist damit endgültig weg (2 Bytes).");
+    SAYS(note, "alt auf dem Server gelöscht, darin 1 Datei");
+    server_folder("/web/a");
+    server_folder("/web/a/b");
+    CHECK(delete(s, "/web/a", NULL) == 1 && !raw_node("/web/a") && server_is("/web/seite/bilder/a.png", "AAAA"));
+    SAYS(meaning, "1 Ordner darin ist damit endgültig weg (0 Bytes).");
+    CHECK(delete(s, "/web/gibtsnicht", NULL) == -1);
+    SAYS(refusal, "gibtsnicht: Gibt es auf dem Server nicht");
+
+    /* Verboten: Der Rest geht weg, die Ordner darüber bleiben stehen. */
+    crowded_folder();
+    raw_node("/web/weg/tief/er")->locked = true;
+    rest = outside("/web/weg");
+    CHECK(delete(s, "/web/weg", &t) == 0 && t.left_out == 1 && t.done == 10 && t.failed == 3);
+    CHECK(strstr(meaning, "10 Dateien und 2 Ordner darin sind damit endgültig weg (7 Bytes). "
+                          "Nicht ganz zu sehen - er: ") == meaning);
+    CHECK(strstr(note, "10 von 13 gelöscht, 3 nicht - er: ") == note);
+    CHECK(server_is("/web/weg/tief/er/index.html", "nicht das andere") && inside("/web/weg") == 3);
+    CHECK(outside("/web/weg") == rest);
+    raw_node("/web/weg")->locked = true;
+    CHECK(delete(s, "/web/weg", &t) == 0 && t.count == 1);
+    CHECK(strstr(meaning, "Was darin ist, ließ sich nicht nachsehen - weg: ") == meaning);
+    CHECK(strstr(note, "weg: ") == note && inside("/web/weg") == 3);
+
+    /* Zwischen Frage und Antwort ändert sich etwas. */
+    static const struct { void (*what)(void); int left; const char *why; } changes[] = {
+        { lock_deep, 3, "10 von 14 gelöscht, 4 nicht - index.html: " },
+        { newcomer, 2, "12 von 14 gelöscht, 2 nicht - tief: " },
+        { lock_top, 10, "3 von 14 gelöscht, 11 nicht - " },
+    };
+    for (int i = 0; i < 3; i++) {
+        crowded_folder();
+        rest = outside("/web/weg");
+        meanwhile = changes[i].what;
+        CHECK(delete(s, "/web/weg", NULL) == 0);
+        meanwhile = NULL;
+        CHECK(strstr(note, changes[i].why) == note);
+        CHECK(inside("/web/weg") == changes[i].left && outside("/web/weg") == rest);
+    }
+    CHECK(own_is("eigene.txt", "bleibt") && fs_free_entries() == FS_MAX_FILES - 1);
+    sftp_close(s);
+}
+
+/* Abbruch, Verbindungsverlust und Speichermangel an jeder Stelle */
+static void test_delete_interrupted(void)
+{
+    tree_t t;
+    crowded_folder();
+    const unsigned long rest = outside("/web/weg");
+    const int everything = inside("/web/weg");
+    sftp_t *s = link_up();
+    watches = requests = 0;
+    CHECK(delete(s, "/web/weg", &t) == 1);
+    const long steps = watches, all = requests;
+    CHECK(steps > 15 && all > 25 && everything == 13);
+
+    for (long k = 0; k < steps; k++) {
+        crowded_folder();
+        watches_left = k;
+        int result = delete(s, "/web/weg", &t);
+        watches_left = -1;
+        CHECK(result <= 0 && t.cancelled && outside("/web/weg") == rest && raw_node("/web/weg"));
+        SAYS(result ? refusal : "", result ? "Abgebrochen" : "");
+        CHECK(result ? inside("/web/weg") == everything
+                     : strncmp(note, "Abgebrochen - ", 14) == 0 && inside("/web/weg") == everything - t.done);
+    }
+    sftp_close(s);
+    for (long k = 0; k < all; k++) {
+        crowded_folder();
+        s = link_up();
+        requests_left = k;
+        int result = delete(s, "/web/weg", &t);
+        requests_left = -1;
+        CHECK(result <= 0 && !sftp_alive(s) && strstr(result ? refusal : note, "Verbindung verloren"));
+        CHECK(outside("/web/weg") == rest && raw_node("/web/weg"));
+        CHECK(inside("/web/weg") == everything - (result ? 0 : t.done));
+        sftp_close(s);
+    }
+    int refused = 0;
+    for (int k = 0; k < 80; k++) {
+        crowded_folder();
+        s = link_up();
+        memory_left = k;
+        int result = delete(s, "/web/weg", &t);
+        memory_left = -1;
+        CHECK(outside("/web/weg") == rest);
+        CHECK(result == 1 ? !raw_node("/web/weg") : raw_node("/web/weg") != NULL);
+        CHECK(result != -1 || inside("/web/weg") == everything);
+        refused += result == -1;
+        sftp_close(s);
+    }
+    CHECK(refused > 10 && refused < 80);
+}
+
+/* Zufällige Bäume: herunterladen, woanders hochladen, vergleichen, dort wieder löschen */
 static void test_random(void)
 {
     for (int round = 0; round < 300; round++) {
@@ -906,6 +1131,8 @@ static void test_random(void)
                       memcmp(twin->data, nodes[i].data, twin->size) == 0);
             }
         }
+        const unsigned long rest = outside("/x");
+        CHECK(delete(s, "/x", NULL) == 1 && !raw_node("/x") && inside("/x") == 0 && outside("/x") == rest);
         sftp_close(s);
     }
 }
@@ -918,6 +1145,8 @@ int main(void)
     test_upload();
     test_limits();
     test_interruptions();
+    test_delete();
+    test_delete_interrupted();
     test_random();
     own_clear();
     server_clear();

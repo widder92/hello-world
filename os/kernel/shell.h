@@ -2,7 +2,7 @@
 #pragma once
 
 #define OS_NAME    "HelloOS"
-#define OS_VERSION "0.32"
+#define OS_VERSION "0.33"
 
 #include <stdbool.h>
 #include <stddef.h>

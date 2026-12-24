@@ -185,13 +185,18 @@ static file_t *next_inside(const char *folder, bool trashed, int *index)
     return NULL;
 }
 
+bool fs_is_litter(const char *name)
+{
+    return (name[0] == '.' && name[1] == '_') || strcmp(name, ".DS_Store") == 0;
+}
+
 /* Erlaubt ist, was auch auf dem Stick (FAT32) und unter Windows geht. */
 bool fs_valid_name(const char *name)
 {
     size_t len = strlen(name);
-    if (len == 0 || len >= FS_NAME_MAX || name[0] == '.' || name[0] == ' ' ||
-        name[len - 1] == '.' || name[len - 1] == ' ')
-        return false;
+    if (len == 0 || len >= FS_NAME_MAX || name[0] == ' ' || name[len - 1] == '.' ||
+        name[len - 1] == ' ' || fs_is_litter(name))
+        return false;                   /* damit auch nicht "." und ".." */
     for (; *name; name++) {
         unsigned char c = (unsigned char)*name;
         if (c < ' ' || c == 127 || c == '/' || c == '\\' || c == ':' ||

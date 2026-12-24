@@ -920,7 +920,10 @@ Start ist alles wieder da.
   HELLOOS öffnen) – HelloOS zeigt sie nach dem nächsten Start.
 - Was HelloOS nicht zeigen kann – etwa Dateien über 32 MB –, lässt es
   unangetastet. „Dateien" nennt unten die Anzahl, und ein Ordner mit solchem
-  Inhalt lässt sich in HelloOS nicht endgültig löschen.
+  Inhalt lässt sich in HelloOS nicht endgültig löschen. Dateien, deren Name mit
+  einem Punkt beginnt (`.htaccess`), zeigt HelloOS ganz normal an. Nur die
+  Hilfsdateien, die macOS ungefragt auf jeden Stick legt (`.DS_Store`, `._…`),
+  blendet es aus; sie verschwinden mit ihrem Ordner.
 - `ls` zeigt hinter jeder Datei, ob sie gesichert ist. Steckt kein Stick
   (etwa in QEMU ohne USB-Laufwerk), arbeitet HelloOS nur im Arbeitsspeicher
   und sagt das auch.
@@ -967,6 +970,13 @@ unter „SSH-Zugang" oder „SFTP".
 - **Ziehen:** von links nach rechts lädt hoch, von rechts nach links holt –
   auch gleich in einen Ordner, der auf der anderen Seite zu sehen ist. Aus einem
   Fenster „Dateien" ziehst du mehrere Dateien und Ordner auf einmal herüber.
+- **Löschen auf dem Server:** Einen Ordner löschst du mit allem darin. HelloOS
+  zählt vorher nach und fragt: „Ordner alt auf dem Server löschen? 29 Dateien und
+  2 Ordner darin sind damit endgültig weg." Einen Papierkorb gibt es dort nicht.
+  Von einer Verknüpfung verschwindet nur sie selbst, nie das, worauf sie zeigt.
+  Lässt sich etwas nicht löschen, bleibt es samt den Ordnern darüber stehen, und
+  unten steht, was und warum. „Abbrechen" hört auch hier mittendrin auf – was
+  bis dahin gelöscht ist, bleibt gelöscht.
 - **Abbrechen und Fehler:** „Abbrechen" oder Esc hört sofort auf; nur eine Datei
   auf dem Server, die gerade ersetzt wird, kommt noch ganz an, damit sie nicht
   zerstört zurückbleibt. Geht eine Datei nicht, kommen die übrigen trotzdem an
@@ -979,8 +989,9 @@ unter „SSH-Zugang" oder „SFTP".
 - Im Terminal geht dasselbe mit `sftp benutzer@server` und den Befehlen
   `ls`, `cd`, `get`, `put`, `rm`, `mkdir`, `mv` (`hilfe` zeigt alle); `lls`
   und `lcd` zeigen und wechseln den eigenen Ordner. `get` und `put` nehmen auch
-  Ordner, Strg+C bricht ab. Eine einzelne Datei, die du nennst, wird hier ohne
-  Rückfrage ersetzt.
+  Ordner, `rm` löscht einen Ordner mit allem darin nach einer Rückfrage; Strg+C
+  bricht ab. Eine einzelne Datei, die du nennst, wird hier ohne Rückfrage ersetzt
+  oder gelöscht.
 
 Was unterstützt wird: SFTP über SSH 2 mit den Verfahren aktueller Server
 (Schlüsselaustausch curve25519 oder ECDH P-256; Serverschlüssel Ed25519, ECDSA
@@ -993,14 +1004,15 @@ Was **nicht** geht:
 - **Anmeldung nur mit Passwort**, nicht mit Schlüsseldatei.
 - Je Datei gehen bis 32 MB, und HelloOS selbst fasst höchstens 1024 Dateien und
   Ordner – passt ein Ordner vom Server nicht mehr hinein, sagt es das vorher.
-- Beim Holen bleibt aus, was HelloOS nicht speichern kann: Namen, die mit einem
-  Punkt beginnen (`.htaccess`) oder Zeichen wie `:` enthalten, und von zwei Namen,
-  die sich nur in Groß- und Kleinschreibung unterscheiden, der zweite. Eine
-  einzelne solche Datei holst du im Terminal unter anderem Namen:
-  `get .htaccess regeln.htaccess`, zurück mit `put regeln.htaccess .htaccess`.
+- Beim Holen bleibt aus, was HelloOS nicht speichern kann: Namen mit Zeichen wie
+  `:` und von zwei Namen, die sich nur in Groß- und Kleinschreibung unterscheiden,
+  der zweite. Eine einzelne solche Datei holst du im Terminal unter anderem
+  Namen: `get plan:2.txt plan-2.txt`, zurück mit `put plan-2.txt plan:2.txt`.
+  Dateien wie `.htaccess`, deren Name mit einem Punkt beginnt, sind dagegen
+  Dateien wie alle anderen und immer zu sehen; nur die Hilfsdateien, die macOS
+  überall hinterlässt (`.DS_Store`, `._…`), zeigt und holt HelloOS nicht.
 - Verknüpfungen auf Ordner werden innerhalb eines Ordners nicht verfolgt; Rechte
   und Änderungszeiten der Dateien reisen nicht mit.
-- Auf dem Server löschen lassen sich nur leere Ordner.
 - Sehr alte Server, die nur veraltete Verfahren anbieten, werden mit einer
   Meldung abgelehnt, die die angebotenen Verfahren nennt.
 
@@ -1365,7 +1377,7 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `tests/settings_test.c` | Einstellungen prüfen: sichern und laden, von Hand veränderte oder beschädigte Dateien, Hintergrundbild; Uhrzeit und Sommerzeit bis 2099 gegen die C-Bibliothek |
 | `tests/textedit_test.c` | Textfeld und Zwischenablage prüfen: Markieren, Einfügen, Suchen, Ersetzen, Maus; zufällige Eingaben, bei denen Rückgängig jede frühere Fassung wiederbringen muss und die Farben immer zum Text passen, auch bei knappem Speicher |
 | `tests/highlight_test.c` | farbige Hervorhebung prüfen: Beispiele jeder Sprache, dazu Unsinn und Halbfertiges |
-| `tests/tree_test.c` | ganze Ordner über SFTP übertragen, gegen einen Server im Arbeitsspeicher: an jeder Stelle abgebrochen, Verbindung verloren, Speicher oder Datenträger voll – und nie darf eine halbe Datei als fertig gelten |
+| `tests/tree_test.c` | ganze Ordner über SFTP übertragen und löschen, gegen einen Server im Arbeitsspeicher: an jeder Stelle abgebrochen, Verbindung verloren, Speicher oder Datenträger voll – nie darf eine halbe Datei als fertig gelten oder beim Löschen etwas außerhalb des Ordners verschwinden |
 | `tests/block_test.c` | Schreibsperre für interne Platten prüfen |
 | `tests/heap_test.c` | Kernel-Heap prüfen: zufälliges Anfordern und Freigeben, Verkettungen, voller Speicher |
 | `tests/js_test.c`, `tests/js/*.js`, `tests/js_oracle.js` | JavaScript-Maschine prüfen (auch mit ständiger Speicherbereinigung und mit verstümmelten Skripten); die Erwartungen prüft Node.js gegen, wenn es installiert ist |
@@ -1388,7 +1400,7 @@ aber nicht gegen Seitenkanäle gehärtet, und der Zufallsgenerator ist einfach
 gehalten. Naheliegende nächste Schritte:
 
 - Claudes Antworten Wort für Wort anzeigen (Streaming), Gespräche speichern
-- in der Dateiübertragung: Anmeldung mit Schlüsseldatei, volle Ordner auf dem Server löschen
+- in der Dateiübertragung: Anmeldung mit Schlüsseldatei, mehreres auf dem Server auf einmal markieren
 - im Browser Text auf der Seite markieren
 - weitere Netzwerkkarten (Realtek), WLAN
 - User-Modus (Ring 3) mit Systemaufrufen und getrennten Adressräumen

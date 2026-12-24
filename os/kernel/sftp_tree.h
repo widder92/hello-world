@@ -6,14 +6,14 @@
  * Rückfrage.
  *
  * Gibt es einen Ordner am Ziel schon, kommt der Inhalt dazu; gelöscht wird
- * dort nichts.
+ * dort nichts. Das macht nur tree_delete(), siehe unten.
  */
 #pragma once
 
 #include "sftp.h"
 
 typedef struct {
-    char *here;                         /* der Pfad bei den eigenen Dateien ... */
+    char *here;                         /* der Pfad bei den eigenen Dateien (beim Löschen NULL) ... */
     char *there;                        /* ... und der auf dem Server */
     uint64_t size;
     int parent;                         /* der Ordner in dieser Liste, -1: keiner */
@@ -23,7 +23,9 @@ typedef struct {
 } tree_item_t;
 
 typedef struct {
-    bool upload;                        /* sonst: vom Server holen */
+    bool upload;                        /* sonst: vom Server holen ... */
+    bool deleting;                      /* ... oder dort löschen */
+    bool link;                          /* zu löschen ist nur eine Verknüpfung */
     tree_item_t *items;                 /* Ordner stehen vor ihrem Inhalt */
     int count, capacity;
     int fresh;                          /* so viele davon gibt es am Ziel noch nicht */
@@ -74,3 +76,20 @@ void tree_free(tree_t *t);
 void tree_conflicts(const tree_t *t, char *out, size_t size);
 /* Was daraus geworden ist; false: Nicht alles kam an. */
 bool tree_result(const tree_t *t, char *out, size_t size);
+
+/*
+ * Löscht etwas auf dem Server, einen Ordner mit allem darin. Auch hier erst
+ * nachsehen, dann fragen, dann handeln: Gelöscht wird nur, was
+ * tree_plan_delete() gefunden hat. Kam in einem Ordner inzwischen etwas dazu,
+ * bleibt er stehen. Einer Verknüpfung wird nie gefolgt - sie selbst
+ * verschwindet, ihr Ziel bleibt.
+ *
+ * files zählt wieder nur die Dateien; done und failed zählen hier alles.
+ */
+bool tree_plan_delete(tree_t *t, sftp_t *s, const char *path, tree_watch_t watch, void *ctx,
+                      char *error, size_t error_size);
+/* "Ordner alt auf dem Server löschen?" und was das bedeutet */
+void tree_delete_question(const tree_t *t, char *what, size_t what_size, char *meaning,
+                          size_t meaning_size);
+void tree_delete(tree_t *t, sftp_t *s, tree_watch_t watch, void *ctx);
+bool tree_delete_result(const tree_t *t, char *out, size_t size);

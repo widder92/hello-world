@@ -35,6 +35,8 @@ bool sftp_realpath(sftp_t *s, const char *path, char *out, size_t size);
 
 /* Angaben zu einem Pfad (alles außer dem Namen), Verknüpfungen werden verfolgt. */
 bool sftp_stat(sftp_t *s, const char *path, sftp_entry_t *entry);
+/* Dasselbe, aber zu einer Verknüpfung selbst und nicht zu ihrem Ziel */
+bool sftp_lstat(sftp_t *s, const char *path, sftp_entry_t *entry);
 
 /* Listet ein Verzeichnis: Ordner zuerst, dann nach Namen. entries mit kfree freigeben. */
 bool sftp_list(sftp_t *s, const char *path, sftp_entry_t **entries, int *count);

@@ -125,6 +125,11 @@ bool fs_unique_path(const char *wanted, bool folder, char *out);
 
 /* Darf eine Datei oder ein Ordner so heißen? */
 bool fs_valid_name(const char *name);
+/*
+ * Legt macOS so etwas ungefragt in jeden Ordner, den es anfasst (".DS_Store",
+ * "._name")? HelloOS zeigt es nicht; mit seinem Ordner verschwindet es.
+ */
+bool fs_is_litter(const char *name);
 /* So viele Dateien und Ordner können noch dazukommen. */
 int fs_free_entries(void);
 

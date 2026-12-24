@@ -1000,7 +1000,7 @@ static bool finish_rename(explorer_t *e)
                                                                       : fs_move(from, to);
     if (err != FS_OK) {
         if (err == FS_ERR_NAME)
-            say(e, true, "Der Name geht nicht: ohne / \\ : * ? \" < > | und ohne Punkt am Rand");
+            say(e, true, "Der Name geht nicht: ohne / \\ : * ? \" < > | und ohne Punkt am Ende");
         else
             say_error(e, "Umbenennen geht nicht", err);
         return false;

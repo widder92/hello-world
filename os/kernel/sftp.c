@@ -11,7 +11,7 @@
 
 enum {
     FXP_INIT = 1, FXP_VERSION = 2, FXP_OPEN = 3, FXP_CLOSE = 4, FXP_READ = 5,
-    FXP_WRITE = 6, FXP_OPENDIR = 11, FXP_READDIR = 12, FXP_REMOVE = 13,
+    FXP_WRITE = 6, FXP_LSTAT = 7, FXP_OPENDIR = 11, FXP_READDIR = 12, FXP_REMOVE = 13,
     FXP_MKDIR = 14, FXP_RMDIR = 15, FXP_REALPATH = 16, FXP_STAT = 17,
     FXP_RENAME = 18,
     FXP_STATUS = 101, FXP_HANDLE = 102, FXP_DATA = 103, FXP_NAME = 104,
@@ -371,16 +371,26 @@ bool sftp_realpath(sftp_t *s, const char *path, char *out, size_t size)
     return true;
 }
 
-bool sftp_stat(sftp_t *s, const char *path, sftp_entry_t *entry)
+static bool attributes_of(sftp_t *s, uint8_t request, const char *path, sftp_entry_t *entry)
 {
     reader_t r;
     memset(entry, 0, sizeof(*entry));
-    uint32_t id = begin(s, FXP_STAT);
+    uint32_t id = begin(s, request);
     add_text(s, path);
     if (!transact(s, id, FXP_ATTRS, &r))
         return false;
     take_attributes(&r, entry);
     return !r.bad;
+}
+
+bool sftp_stat(sftp_t *s, const char *path, sftp_entry_t *entry)
+{
+    return attributes_of(s, FXP_STAT, path, entry);
+}
+
+bool sftp_lstat(sftp_t *s, const char *path, sftp_entry_t *entry)
+{
+    return attributes_of(s, FXP_LSTAT, path, entry);
 }
 
 static bool close_handle(sftp_t *s, const uint8_t *handle, size_t handle_len)
@@ -476,6 +486,11 @@ bool sftp_list(sftp_t *s, const char *path, sftp_entry_t **entries, int *count)
                 (name_len == 2 && name[0] == '.' && name[1] == '.'))
                 continue;
             memcpy(entry.name, name, name_len);
+            bool is_path = false;       /* so etwas kann kein Name sein */
+            for (size_t i = 0; i < name_len; i++)
+                is_path = is_path || name[i] == '/' || name[i] == '\0';
+            if (is_path)
+                continue;
 
             if (n == cap) {
                 int bigger = cap ? cap * 2 : 64;

@@ -394,8 +394,8 @@ typedef struct {
 static bool load_visit(void *ctx, const char *name, const fat_file_t *file)
 {
     load_t *l = ctx;
-    if (name[0] == '.')
-        return true;                    /* Hilfsdateien anderer Systeme (.DS_Store ...) */
+    if (fs_is_litter(name))
+        return true;
 
     /*
      * Zwei Einträge für denselben Inhalt: Beim Verschieben fiel der Strom aus.

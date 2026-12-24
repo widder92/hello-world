@@ -334,7 +334,10 @@ static void test_files(void)
     CHECK(put("a.txt", "eins") == FS_OK && put("b.txt", "zwei") == FS_OK);
     CHECK(fs_move("a.txt", "b.txt") == FS_ERR_EXISTS && fs_move("a.txt", "B.TXT") == FS_ERR_EXISTS);
     CHECK(fs_move("fehlt.txt", "c.txt") == FS_ERR_NOT_FOUND);
-    CHECK(fs_move("a.txt", "") == FS_ERR_NAME && fs_move("a.txt", ".versteckt") == FS_ERR_NAME);
+    CHECK(fs_move("a.txt", "") == FS_ERR_NAME && fs_move("a.txt", "punkt.") == FS_ERR_NAME);
+    CHECK(fs_move("a.txt", ".") == FS_ERR_NAME && fs_move("a.txt", "..") == FS_ERR_NAME &&
+          fs_move("a.txt", "...") == FS_ERR_NAME && fs_move("a.txt", "._a.txt") == FS_ERR_NAME &&
+          fs_move("a.txt", ".DS_Store") == FS_ERR_NAME);
     CHECK(fs_move("a.txt", " vorn") == FS_ERR_NAME && fs_move("a.txt", "hinten ") == FS_ERR_NAME);
     CHECK(fs_move("a.txt", "x/y") == FS_ERR_NO_FOLDER);
     CHECK(holds("a.txt", "eins") && holds("b.txt", "zwei"));
@@ -635,6 +638,33 @@ static void test_early(void)
     CHECK(fs_find("meins.txt")->saved && !fs_find("meins.txt")->builtin && in_step());
 }
 
+/* Namen, die mit einem Punkt beginnen: Dateien wie alle anderen */
+static void test_dot_names(void)
+{
+    char name[FS_PATH_MAX];
+    wipe();
+    CHECK(fs_make_folder("Seite") == FS_OK && fs_make_folder("Seite/.git") == FS_OK);
+    CHECK(put("Seite/.htaccess", "Require all granted") == FS_OK && put(".env", "A=1") == FS_OK);
+    CHECK(put("Seite/.git/config", "[core]") == FS_OK && put(".user.ini", "x") == FS_OK);
+    CHECK(put("htaccess", "ohne Punkt") == FS_OK && put(".a", "") == FS_OK && in_step());
+    reboot();
+    CHECK(holds("Seite/.htaccess", "Require all granted") && holds("seite/.HTACCESS", "Require all granted"));
+    CHECK(holds(".env", "A=1") && holds("Seite/.git/config", "[core]") && holds(".user.ini", "x") &&
+          holds("htaccess", "ohne Punkt") && holds(".a", ""));
+    CHECK(count_files(false) == 6 && fs_unseen("", false) == 0 && fs_unseen("Seite", false) == 0);
+
+    CHECK(fs_unique_path("Seite/.htaccess", false, name) && strcmp(name, "Seite/.htaccess-2") == 0);
+    CHECK(fs_unique_path(".user.ini", false, name) && strcmp(name, ".user-2.ini") == 0);
+    CHECK(fs_move("Seite/.htaccess", ".htaccess") == FS_OK && fs_copy(".htaccess", "Seite/.htaccess") == FS_OK);
+    CHECK(put(".htaccess", "Deny") == FS_OK && in_step());
+    CHECK(fs_trash("Seite/.git") == FS_OK && fs_trash(".env") == FS_OK && in_step());
+    reboot();
+    CHECK(holds(".htaccess", "Deny") && holds("Seite/.htaccess", "Require all granted"));
+    CHECK(!fs_find("Seite/.git") && fs_restore(".git", NULL) == FS_OK && holds("Seite/.git/config", "[core]"));
+    CHECK(fs_restore(".env", NULL) == FS_OK && holds(".env", "A=1") && in_step());
+    CHECK(fs_remove(".env") == FS_OK && fs_trash("Seite") == FS_OK && fs_purge("Seite") == FS_OK && in_step());
+}
+
 /* Was HelloOS nicht zeigen kann, darf es auch nicht löschen. */
 static void test_unseen(void)
 {
@@ -645,6 +675,7 @@ static void test_unseen(void)
     longest[sizeof(longest) - 1] = '\0';
     storage_save(STORAGE_FILES, "Alt/da.txt", "da", 2);
     storage_save(STORAGE_FILES, "Alt/.DS_Store", "egal", 4);
+    storage_save(STORAGE_FILES, "Alt/._da.txt", "egal", 4);
     char path[FS_NAME_MAX + 60];
     snprintf(path, sizeof(path), "Alt/tiefer/%s", longest);
     storage_save(STORAGE_FILES, path, "wichtig", 7);
@@ -929,6 +960,7 @@ int main(void)
     test_paths();
     test_trash();
     test_early();
+    test_dot_names();
     test_unseen();
     test_names();
     test_power_cut();

@@ -68,7 +68,7 @@ typedef enum {
 typedef enum {
     PROMPT_NONE,
     PROMPT_WAIT,                        /* der Helfer hat etwas gefragt und wartet */
-    PROMPT_CONFIRM,                     /* Rückfrage vor einer Aktion */
+    PROMPT_CONFIRM,                     /* eigene Datei löschen? */
     PROMPT_NAME,                        /* Name für einen neuen Ordner */
 } prompt_t;
 
@@ -103,7 +103,6 @@ typedef struct {
     bool busy;
     job_t job;
     char job_name[256];
-    bool job_directory;
     char *names;                        /* was übertragen wird, hinter jedem ein '\n' ... */
     char job_folder[FS_PATH_MAX];       /* ... in oder aus diesem eigenen Ordner ... */
     char job_remote[1024];              /* ... und diesem auf dem Server */
@@ -119,7 +118,6 @@ typedef struct {
     char prompt_line[2][320];
     char prompt_yes[20];
     bool prompt_skip;                   /* auch "Überspringen" anbieten */
-    bool confirm_local;                 /* löschen, aber hier und nicht auf dem Server */
     answer_t answer;                    /* für den Helfer */
     char input[64];
     size_t input_len;
@@ -150,10 +148,11 @@ static bool watch(void *ctx, const tree_t *t)
     if (t->now) {
         strlcpy(app->job_name, fs_base_name(t->now->there), sizeof(app->job_name));
         const int file = t->done + t->kept + t->failed + 1;
-        app->file = file < t->files ? file : t->files;
-        app->files = t->files;
-        app->progress_done = t->bytes_done;
-        app->progress_total = t->bytes;
+        const int files = t->deleting ? t->count : t->files;
+        app->file = file < files ? file : files;
+        app->files = files;
+        app->progress_done = t->deleting ? (uint64_t)(t->done + t->failed) : t->bytes_done;
+        app->progress_total = t->deleting ? (uint64_t)t->count : t->bytes;
     } else {
         set_status(app, false, "Sehe nach, was dazugehört: %d gefunden", t->count);
     }
@@ -206,6 +205,15 @@ static bool load_directory(app_t *app, const char *path)
     return true;
 }
 
+/* Ein Auftrag für sftp_tree.h ist vorbei; gab es dabei ein Nein, ist das kein Fehler. */
+static void report(app_t *app, tree_t *t, bool good, bool refused, const char *text)
+{
+    tree_free(t);
+    set_status(app, !good, "%s", text);
+    if (!good && !refused && !app->cancel)
+        sound_play(SOUND_ERROR);
+}
+
 /*
  * Überträgt, was in names steht. Gibt es etwas davon am Ziel schon, wird einmal
  * gefragt: ersetzen, überspringen oder ganz sein lassen.
@@ -233,12 +241,32 @@ static void exchange(app_t *app, bool upload)
             good = tree_result(&t, text, sizeof(text));
         }
     }
-    tree_free(&t);
     if (upload && answer != ANSWER_NO && sftp_alive(app->sftp))
         load_directory(app, app->cwd);
-    set_status(app, !good, "%s", text);
-    if (!good && !app->cancel && answer != ANSWER_NO)
-        sound_play(SOUND_ERROR);
+    report(app, &t, good, answer == ANSWER_NO, text);
+}
+
+/* Löscht job_name auf dem Server, nach einer Rückfrage; einen Ordner mit allem darin. */
+static void delete_remote(app_t *app)
+{
+    tree_t t;
+    char text[sizeof(app->status)], path[1024];
+    bool good = false, refused = false;
+
+    sftp_join(app->cwd, app->job_name, path, sizeof(path));
+    if (tree_plan_delete(&t, app->sftp, path, watch, app, text, sizeof(text))) {
+        tree_delete_question(&t, app->prompt_line[0], sizeof(app->prompt_line[0]),
+                             app->prompt_line[1], sizeof(app->prompt_line[1]));
+        refused = wait_for_answer(app, "Löschen", false) != ANSWER_YES;
+        strlcpy(text, "Nichts gelöscht", sizeof(text));
+        if (!refused) {
+            tree_delete(&t, app->sftp, watch, app);
+            good = tree_delete_result(&t, text, sizeof(text));
+            if (sftp_alive(app->sftp))
+                load_directory(app, app->cwd);
+        }
+    }
+    report(app, &t, good, refused, text);
 }
 
 static void remember_server(const app_t *app)
@@ -298,16 +326,8 @@ static void worker(void *arg)
         ok = true;                      /* was schiefging, steht schon in der Statuszeile */
         break;
     case JOB_DELETE:
-        sftp_join(app->cwd, app->job_name, path, sizeof(path));
-        ok = app->job_directory ? sftp_rmdir(app->sftp, path)
-                                : sftp_remove(app->sftp, path);
-        if (ok) {
-            set_status(app, false, "%s auf dem Server gelöscht", app->job_name);
-            ok = load_directory(app, app->cwd);
-        } else if (app->job_directory && sftp_alive(app->sftp)) {
-            set_status(app, true, "Der Ordner ließ sich nicht löschen - ist er leer?");
-            ok = true;
-        }
+        delete_remote(app);
+        ok = true;
         break;
     case JOB_MKDIR:
         sftp_join(app->cwd, app->job_name, path, sizeof(path));
@@ -336,13 +356,12 @@ static void worker(void *arg)
     app->busy = false;
 }
 
-static void start_job(app_t *app, job_t job, const char *name, bool directory)
+static void start_job(app_t *app, job_t job, const char *name)
 {
     if (app->busy)
         return;
     app->job = job;
     strlcpy(app->job_name, name ? name : "", sizeof(app->job_name));
-    app->job_directory = directory;
     app->progress_done = app->progress_total = 0;
     app->file = app->files = 0;
     app->cancel = false;
@@ -375,13 +394,14 @@ static void start_exchange(app_t *app, bool upload, const char *names, const cha
     strlcpy(app->job_folder, folder, sizeof(app->job_folder));
     strlcpy(app->job_remote, remote, sizeof(app->job_remote));
     set_status(app, false, "");
-    start_job(app, upload ? JOB_UPLOAD : JOB_DOWNLOAD, NULL, false);
+    start_job(app, upload ? JOB_UPLOAD : JOB_DOWNLOAD, NULL);
 }
 
 /* Lässt sich das, was gerade läuft, abbrechen? */
 static bool can_cancel(const app_t *app)
 {
-    return app->busy && (app->job == JOB_UPLOAD || app->job == JOB_DOWNLOAD) &&
+    return app->busy &&
+           (app->job == JOB_UPLOAD || app->job == JOB_DOWNLOAD || app->job == JOB_DELETE) &&
            app->prompt == PROMPT_NONE && !app->cancel;
 }
 
@@ -787,18 +807,6 @@ static const listed_t *selected_local(const app_t *app)
     return local_entry(app, app->local_selected);
 }
 
-/* Vor dem Löschen von job_name; erst nach einem Ja geht es in confirmed() weiter. */
-static void ask_delete(app_t *app, bool local, bool directory, const char *line0, const char *line1)
-{
-    strlcpy(app->prompt_line[0], line0, sizeof(app->prompt_line[0]));
-    strlcpy(app->prompt_line[1], line1, sizeof(app->prompt_line[1]));
-    strlcpy(app->prompt_yes, "Löschen", sizeof(app->prompt_yes));
-    sound_play(SOUND_NOTIFY);
-    app->confirm_local = local;
-    app->job_directory = directory;
-    app->prompt = PROMPT_CONFIRM;
-}
-
 static bool need_connection(app_t *app)
 {
     if (!app->connected)
@@ -818,7 +826,7 @@ static void action_connect(app_t *app)
     } else if (app->field_len[F_HOST] == 0 || app->field_len[F_USER] == 0) {
         set_status(app, true, "Server und Benutzer müssen eingetragen sein");
     } else {
-        start_job(app, JOB_CONNECT, NULL, false);
+        start_job(app, JOB_CONNECT, NULL);
     }
 }
 
@@ -855,9 +863,9 @@ static void action_open_remote(app_t *app)
     if (!app->connected || app->remote_selected >= remote_rows(app))
         return;
     if (!e)
-        start_job(app, JOB_LIST, "..", true);
+        start_job(app, JOB_LIST, "..");
     else if (e->directory)
-        start_job(app, JOB_LIST, e->name, true);
+        start_job(app, JOB_LIST, e->name);
     else
         action_download(app);
 }
@@ -884,44 +892,35 @@ static void action_edit(app_t *app)
 static void action_delete_local(app_t *app)
 {
     const listed_t *f = selected_local(app);
-    char line[320];
     if (!f)
         return;
     strlcpy(app->job_name, f->name, sizeof(app->job_name));
-    ksnprintf(line, sizeof(line), f->folder ? "Eigenen Ordner %s mit allem darin löschen?"
-                                            : "Eigene Datei %s löschen?", f->name);
-    ask_delete(app, true, f->folder, line, "Aus dem Papierkorb lässt sich das zurückholen.");
+    ksnprintf(app->prompt_line[0], sizeof(app->prompt_line[0]),
+              f->folder ? "Eigenen Ordner %s mit allem darin löschen?" : "Eigene Datei %s löschen?",
+              f->name);
+    strlcpy(app->prompt_line[1], "Aus dem Papierkorb lässt sich das zurückholen.",
+            sizeof(app->prompt_line[1]));
+    strlcpy(app->prompt_yes, "Löschen", sizeof(app->prompt_yes));
+    app->prompt = PROMPT_CONFIRM;       /* weiter geht es in confirmed() */
+    sound_play(SOUND_NOTIFY);
 }
 
 static void action_delete_remote(app_t *app)
 {
     const sftp_entry_t *e = remote_entry(app, app->remote_selected);
-    char line[320];
-    if (!need_connection(app) || !e)
-        return;
-    strlcpy(app->job_name, e->name, sizeof(app->job_name));
-    ksnprintf(line, sizeof(line), "%s %s auf dem Server löschen?",
-              e->directory ? "Ordner" : "Datei", e->name);
-    ask_delete(app, false, e->directory, line, "Das lässt sich nicht rückgängig machen.");
+    if (need_connection(app) && e)
+        start_job(app, JOB_DELETE, e->name);
 }
 
-/* Der Benutzer hat die Rückfrage bejaht. */
+/* Die eigene Datei darf weg. */
 static void confirmed(app_t *app)
 {
-    app->prompt = PROMPT_NONE;
-    if (app->confirm_local) {
-        char path[FS_PATH_MAX];
-        int err = fs_join(app->folder, app->job_name, path) ? fs_trash(path) : FS_ERR_LONG;
-        if (err == FS_OK)
-            set_status(app, false, "%s liegt im Papierkorb", app->job_name);
-        else
-            set_status(app, true, "%s ließ sich nicht löschen: %s", app->job_name,
-                       fs_error_text(err));
-        return;
-    }
-    char name[256];
-    strlcpy(name, app->job_name, sizeof(name));
-    start_job(app, JOB_DELETE, name, app->job_directory);
+    char path[FS_PATH_MAX];
+    int err = fs_join(app->folder, app->job_name, path) ? fs_trash(path) : FS_ERR_LONG;
+    if (err == FS_OK)
+        set_status(app, false, "%s liegt im Papierkorb", app->job_name);
+    else
+        set_status(app, true, "%s ließ sich nicht löschen: %s", app->job_name, fs_error_text(err));
 }
 
 /* Eine Antwort auf die Rückfrage, die gerade unten steht */
@@ -930,10 +929,10 @@ static void answered(app_t *app, answer_t answer)
     if (app->prompt == PROMPT_WAIT) {
         if (app->answer == ANSWER_NONE)
             app->answer = answer;       /* der Helfer macht weiter */
-    } else if (answer == ANSWER_YES) {
-        confirmed(app);
     } else {
         app->prompt = PROMPT_NONE;
+        if (answer == ANSWER_YES)
+            confirmed(app);
     }
 }
 
@@ -1033,7 +1032,7 @@ static void button_pressed(app_t *app, int button)
     case B_DELETE_REMOTE: action_delete_remote(app); break;
     case B_RELOAD:
         if (need_connection(app))
-            start_job(app, JOB_LIST, ".", true);
+            start_job(app, JOB_LIST, ".");
         break;
     case B_MKDIR:
         if (need_connection(app)) {
@@ -1060,7 +1059,7 @@ static void key_pressed(app_t *app, int key, int mods)
         } else if (key == '\n') {
             app->prompt = PROMPT_NONE;
             if (app->input_len > 0)
-                start_job(app, JOB_MKDIR, app->input, true);
+                start_job(app, JOB_MKDIR, app->input);
         } else {
             size_t n = 0;
             textline_key(app->input, &app->input_len, sizeof(app->input), key, mods, 0);
@@ -1119,7 +1118,7 @@ static void key_pressed(app_t *app, int key, int mods)
             app->local_selected = 0;
             action_edit(app);
         } else if (!local && has_parent(app)) {
-            start_job(app, JOB_LIST, "..", true);
+            start_job(app, JOB_LIST, "..");
         }
         return;
     case '\n':
