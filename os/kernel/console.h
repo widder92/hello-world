@@ -5,6 +5,7 @@
 #pragma once
 
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stddef.h>
 
 typedef enum {
@@ -24,6 +25,7 @@ struct console {
     void (*set_color)(console_t *self, console_color_t color);
     void (*clear)(console_t *self);
     int (*getchar)(console_t *self);    /* blockiert; -1: Konsole geschlossen */
+    bool (*interrupted)(console_t *self);           /* siehe unten; NULL: nie */
     void (*release)(console_t *self);   /* letzte Referenz ist weg */
     int refs;
 };
@@ -37,6 +39,11 @@ void console_write(const char *data, size_t len);
 void console_set_color(console_color_t color);
 void console_clear(void);
 int console_getchar(void);
+/*
+ * Für alles, was länger dauert: Hat der Benutzer Strg+C gedrückt oder das
+ * Fenster geschlossen? Wartet nicht; andere Tasten bleiben für später liegen.
+ */
+bool console_interrupted(void);
 
 /*
  * Formatierte Ausgabe: %s %c %d %u %x %X %p %% mit Breite, '0' und '-'.

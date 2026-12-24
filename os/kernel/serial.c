@@ -152,9 +152,25 @@ static int con_getchar(console_t *self)
     }
 }
 
+static bool con_interrupted(console_t *self)
+{
+    (void)self;
+    bool found = false;
+    uint64_t flags = irq_save();
+    for (unsigned i = tail; i != head && !found; i = (i + 1) % BUFFER_SIZE) {
+        if (buffer[i] == 3) {           /* was davor getippt wurde, gilt nicht mehr */
+            tail = (i + 1) % BUFFER_SIZE;
+            found = true;
+        }
+    }
+    irq_restore(flags);
+    return found;
+}
+
 static console_t console = {
     .putc = con_putc,
     .getchar = con_getchar,
+    .interrupted = con_interrupted,
     .refs = 1,                          /* wird nie freigegeben */
 };
 

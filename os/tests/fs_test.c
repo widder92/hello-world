@@ -697,7 +697,7 @@ static void test_names(void)
         }
         memcpy(longest + n, ".txt", 5);
         CHECK(put(longest, "x") == FS_OK);
-        CHECK(fs_unique_path(longest, false, name) && valid_name(name) && !fs_find(name));
+        CHECK(fs_unique_path(longest, false, name) && fs_valid_name(name) && !fs_find(name));
         size_t len = strlen(name);
         CHECK(len < FS_NAME_MAX && strcmp(name + len - 6, "-2.txt") == 0);
         CHECK((uint8_t)name[len - 7] == 0xBC);              /* kein halbes Zeichen */

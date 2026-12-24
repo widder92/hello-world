@@ -6,7 +6,7 @@ bedient (Symbole, Startmenü, Dateimanager mit Ordnern, Papierkorb,
 Einstellungen),
 Netzwerk, einem eigenen Browser (mit eigener JavaScript-Maschine), Texteditor,
 verschlüsselter Dateiübertragung (SFTP), signierten Updates und eingebautem
-Claude. Kein Linux, kein GRUB, keine fremde Bibliothek: rund 79 000 Zeilen C
+Claude. Kein Linux, kein GRUB, keine fremde Bibliothek: rund 81 000 Zeilen C
 und etwas Assembler.
 
 ![Der Desktop mit eigenem Hintergrundbild, dem Programm „Dateien" und der Bildanzeige](docs/screenshot.png)
@@ -50,8 +50,9 @@ und etwas Assembler.
   gesichert, von dem HelloOS startet, und sind dort auch unter Windows zu sehen
 - **Neben Windows**: vom USB-Stick – oder fest eingerichtet in einer eigenen
   Partition der internen Platte (NVMe, SATA), mit Eintrag im Startmenü des PCs
-- **Dateien mit einem Server austauschen** über SFTP – verschlüsselt, mit
-  Prüfung des Serverschlüssels; als Fenster mit zwei Spalten oder im Terminal
+- **Dateien und ganze Ordner mit einem Server austauschen** über SFTP –
+  verschlüsselt, mit Prüfung des Serverschlüssels; als Fenster mit zwei Spalten
+  oder im Terminal
 - **Eingabegeräte**: USB-Tastaturen und -Mäuse (xHCI, auch An- und Abstecken
   im Betrieb) sowie PS/2, wie es viele Notebook-Tastaturen intern noch nutzen;
   deutsche und US-Tastaturbelegung
@@ -381,10 +382,10 @@ nicht, steht dort „Hier geht das nicht".
 | dem Texteditor oder seinem Symbol auf dem Desktop | öffnet die Datei; gibt es im Fenster ungesicherte Änderungen, in einem neuen |
 | der Bildanzeige | zeigt das Bild |
 | Terminal, Claude | fügt die Pfade in die Eingabe ein |
-| der rechten Seite der [Dateiübertragung](#dateiübertragung-sftp) | lädt die Dateien hoch, eine nach der anderen |
+| der rechten Seite der [Dateiübertragung](#dateiübertragung-sftp) | lädt Dateien und ganze Ordner hoch – in den Ordner, der dort offen ist, oder in den unter dem Zeiger |
 
-Aus der Dateiübertragung lässt sich ebenso eine Datei vom Server in ein Fenster
-„Dateien" ziehen. Liegt das Ziel verdeckt, halte einen Moment über seinem Knopf
+Aus der Dateiübertragung lässt sich ebenso eine Datei oder ein Ordner vom Server
+in ein Fenster „Dateien" ziehen. Liegt das Ziel verdeckt, halte einen Moment über seinem Knopf
 in der Taskleiste – dann kommt das Fenster nach vorn; über dem Streifen ganz
 rechts gehen alle aus dem Weg. Esc bricht ab.
 
@@ -936,7 +937,7 @@ sie und damit auch die darin gespeicherten Dateien.
 
 ## Webseite bearbeiten: Editor und Dateiübertragung
 
-![Dateiübertragung: links ein eigener Ordner, rechts der Server](docs/screenshot-transfer.png)
+![Dateiübertragung: links die eigenen Dateien, rechts der Server; ein ganzer Ordner ist gerade unterwegs](docs/screenshot-transfer.png)
 
 Der Weg einer Änderung an einer Webseite: Datei vom Server holen, im Editor
 ändern, wieder hochladen.
@@ -955,20 +956,31 @@ unter „SSH-Zugang" oder „SFTP".
   ändert er sich später, erscheint eine deutliche Warnung.
 - **Bedienung:** Doppelklick (oder Enter) öffnet einen Ordner auf dem Server
   bzw. holt eine Datei in den Ordner, der links offen ist; links öffnet er
-  einen Ordner oder die Datei im Editor. Hochladen, Löschen und neue Ordner
-  gehen über die Knöpfe. Bevor etwas überschrieben oder gelöscht wird, fragt
-  HelloOS nach; eigene Dateien kommen in den Papierkorb.
+  einen Ordner oder die Datei im Editor. Hochladen, Herunterladen, Löschen und
+  neue Ordner gehen über die Knöpfe. Bevor etwas überschrieben oder gelöscht
+  wird, fragt HelloOS nach; eigene Dateien kommen in den Papierkorb.
+- **Ganze Ordner:** „Hochladen" und „Herunterladen" nehmen auch einen Ordner,
+  mit allem darin. Gibt es ihn am Ziel schon, kommt der Inhalt dazu; gelöscht
+  wird dort nichts. Sind einzelne Dateien schon da, fragt HelloOS einmal für
+  alle: ersetzen, überspringen (nur das Fehlende übertragen) oder abbrechen.
+  Unten steht, die wievielte Datei gerade unterwegs ist.
 - **Ziehen:** von links nach rechts lädt hoch, von rechts nach links holt –
-  auch gleich in einen Ordner, der links zu sehen ist. Aus einem Fenster
-  „Dateien" ziehst du mehrere Dateien auf einmal herüber; sie gehen
-  nacheinander auf die Reise. Ein „Abbrechen" bei einer Rückfrage oder ein
-  Fehler beendet den Rest, und unten steht, wie viele angekommen sind.
+  auch gleich in einen Ordner, der auf der anderen Seite zu sehen ist. Aus einem
+  Fenster „Dateien" ziehst du mehrere Dateien und Ordner auf einmal herüber.
+- **Abbrechen und Fehler:** „Abbrechen" oder Esc hört sofort auf; nur eine Datei
+  auf dem Server, die gerade ersetzt wird, kommt noch ganz an, damit sie nicht
+  zerstört zurückbleibt. Geht eine Datei nicht, kommen die übrigen trotzdem an
+  die Reihe, und am Ende steht unten, was fehlt und warum. Reißt die Verbindung
+  ab, kann die letzte Datei auf dem Server unvollständig sein – einfach
+  noch einmal übertragen.
 - **Passwort:** Es wird nur für die Anmeldung benutzt und nirgends
   gespeichert. Server, Port und Benutzer der letzten Verbindung merkt sich
   HelloOS (Ordner `HELLOOS` auf dem Stick).
 - Im Terminal geht dasselbe mit `sftp benutzer@server` und den Befehlen
   `ls`, `cd`, `get`, `put`, `rm`, `mkdir`, `mv` (`hilfe` zeigt alle); `lls`
-  und `lcd` zeigen und wechseln den eigenen Ordner.
+  und `lcd` zeigen und wechseln den eigenen Ordner. `get` und `put` nehmen auch
+  Ordner, Strg+C bricht ab. Eine einzelne Datei, die du nennst, wird hier ohne
+  Rückfrage ersetzt.
 
 Was unterstützt wird: SFTP über SSH 2 mit den Verfahren aktueller Server
 (Schlüsselaustausch curve25519 oder ECDH P-256; Serverschlüssel Ed25519, ECDSA
@@ -979,13 +991,22 @@ Was **nicht** geht:
 - **kein FTP und kein FTPS** – nur SFTP. Bietet dein Hoster ausschließlich FTP
   an, kann HelloOS dort nichts übertragen.
 - **Anmeldung nur mit Passwort**, nicht mit Schlüsseldatei.
-- Nur Dateien, keine ganzen Ordner; je Datei bis 32 MB.
+- Je Datei gehen bis 32 MB, und HelloOS selbst fasst höchstens 1024 Dateien und
+  Ordner – passt ein Ordner vom Server nicht mehr hinein, sagt es das vorher.
+- Beim Holen bleibt aus, was HelloOS nicht speichern kann: Namen, die mit einem
+  Punkt beginnen (`.htaccess`) oder Zeichen wie `:` enthalten, und von zwei Namen,
+  die sich nur in Groß- und Kleinschreibung unterscheiden, der zweite. Eine
+  einzelne solche Datei holst du im Terminal unter anderem Namen:
+  `get .htaccess regeln.htaccess`, zurück mit `put regeln.htaccess .htaccess`.
+- Verknüpfungen auf Ordner werden innerhalb eines Ordners nicht verfolgt; Rechte
+  und Änderungszeiten der Dateien reisen nicht mit.
+- Auf dem Server löschen lassen sich nur leere Ordner.
 - Sehr alte Server, die nur veraltete Verfahren anbieten, werden mit einer
   Meldung abgelehnt, die die angebotenen Verfahren nennt.
 
 ### Texteditor
 
-![Der Texteditor beim Suchen und Ersetzen](docs/screenshot-editor.png)
+![Der Texteditor mit einer Webseite in Farbe, unten die Leiste zum Suchen und Ersetzen](docs/screenshot-editor.png)
 
 Symbol „Texteditor", F6 oder `edit <datei>` im Terminal. Ohne Dateinamen erscheint
 eine Liste zum Anklicken, durch deren Ordner du blättern kannst; ein neuer Name
@@ -1021,10 +1042,18 @@ Strg+Z nimmt das zurück. Ein leeres unteres Feld löscht, was gefunden wird.
 Gesucht wird innerhalb einer Zeile und Zeichen für Zeichen; Platzhalter gibt es
 nicht.
 
+**Farben:** Kommentare, Texte in Anführungszeichen, Schlüsselwörter, Zahlen,
+HTML-Tags und ihre Attribute haben je eine eigene Farbe – so fällt ein fehlendes
+Anführungszeichen sofort auf. Welche Sprache es ist, sagt die Endung des
+Dateinamens: HTML, XML, CSS (auch SCSS und Less), JavaScript, TypeScript, JSON,
+PHP, Python, C, C++, Java, SQL, Shell-Skripte, Markdown sowie INI- und andere
+Konfigurationsdateien. In einer Webseite werden auch das CSS, JavaScript und PHP
+darin gefärbt. Die Farben sind nur eine Anzeige: Geprüft wird nichts, und an der
+Datei ändert sich nichts.
+
 Neue Zeilen übernehmen die Einrückung der vorigen, lange Zeilen werden nicht
 umbrochen (der Ausschnitt wandert mit), Windows-Zeilenenden bleiben erhalten.
-Eine farbige Hervorhebung fehlt. Darstellen kann die Schrift nur lateinische
-Zeichen.
+Darstellen kann die Schrift nur lateinische Zeichen.
 
 ### Wofür das taugt – und wofür nicht
 
@@ -1038,8 +1067,8 @@ Onlineshop:**
 - HelloOS hat keinen Speicherschutz; die Kryptografie ist nicht gegen
   Seitenkanäle gehärtet. Für Zugangsdaten zu einem Shop mit Kundendaten ist
   das zu wenig.
-- **WordPress lässt sich nur eingeschränkt bedienen.** Der eingebaute Browser
-  kennt kein JavaScript; was damit geht und was nicht, steht unter
+- **WordPress lässt sich nur eingeschränkt bedienen.** Was im eingebauten
+  Browser geht und was nicht, steht unter
   [Browser](#wordpress-im-browser-von-helloos).
 - Windows-Programme laufen nicht.
 
@@ -1309,7 +1338,7 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `kernel/dom.c` | das veränderbare Abbild einer Seite (DOM): Baum lesen, umbauen, wieder zu Quelltext machen |
 | `kernel/dom_js.c`, `kernel/domlib.js`, `kernel/script.h` | Skripte einer Seite: Verbindung von Abbild und JavaScript-Maschine; `window`, `document` und die Elemente, zum großen Teil selbst in JavaScript geschrieben |
 | `kernel/image*.c`, `kernel/inflate.c` | Bilder entschlüsseln (PNG, JPEG, GIF) und verkleinern |
-| `kernel/ssh.c`, `kernel/sftp.c` | SSH-Client, Dateiübertragung per SFTP |
+| `kernel/ssh.c`, `kernel/sftp.c`, `kernel/sftp_tree.c` | SSH-Client, Dateiübertragung per SFTP, ganze Ordner übertragen |
 | `kernel/json.c` | JSON lesen und schreiben |
 | `kernel/claude.c`, `kernel/claude_app.c` | Anbindung an die Claude-API, Chatfenster |
 | `kernel/update.c` | Selbstaktualisierung |
@@ -1320,6 +1349,7 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `kernel/explorer.c`, `kernel/viewer.c`, `kernel/filetype.c` | Dateimanager, Bildanzeige; welche Datei mit welchem Programm aufgeht |
 | `kernel/terminal.c`, `kernel/shell.c` | Terminalfenster und Kommandozeile |
 | `kernel/editor.c`, `kernel/textedit.c`, `kernel/transfer.c` | Texteditor und sein Textfeld (Markieren, Verlauf, Suchen und Ersetzen), Fenster zur Dateiübertragung |
+| `kernel/highlight.c` | farbige Hervorhebung: zerlegt eine Zeile nach den Regeln ihrer Sprache |
 | `kernel/clipboard.c` | die gemeinsame Zwischenablage für Text und Dateien |
 | `kernel/sound.c` | Ton: Treiber für Intel HD Audio, Mischer, errechnete Systemklänge |
 | `kernel/sysmon.c`, `kernel/paint.c`, `kernel/about.c` | Systemmonitor, Malprogramm, Dialoge |
@@ -1333,7 +1363,9 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `tests/web_test.c` | Web-Adressen und Seitenaufbau prüfen (Text, Tabellen, Kästen neben dem Text, Spalten und Raster, HTML5), auch mit beschädigten Seiten |
 | `tests/fs_test.c` | eigene Dateien prüfen, bis hinunter zum FAT32-Dateisystem: Ordner, Pfade, umbenennen, verschieben, kopieren, Papierkorb, voller oder widerspenstiger Datenträger, Abbruch mittendrin; dazu zufällige Folgen von Aktionen |
 | `tests/settings_test.c` | Einstellungen prüfen: sichern und laden, von Hand veränderte oder beschädigte Dateien, Hintergrundbild; Uhrzeit und Sommerzeit bis 2099 gegen die C-Bibliothek |
-| `tests/textedit_test.c` | Textfeld und Zwischenablage prüfen: Markieren, Einfügen, Suchen, Ersetzen, Maus; zufällige Eingaben, bei denen Rückgängig jede frühere Fassung wiederbringen muss, auch bei knappem Speicher |
+| `tests/textedit_test.c` | Textfeld und Zwischenablage prüfen: Markieren, Einfügen, Suchen, Ersetzen, Maus; zufällige Eingaben, bei denen Rückgängig jede frühere Fassung wiederbringen muss und die Farben immer zum Text passen, auch bei knappem Speicher |
+| `tests/highlight_test.c` | farbige Hervorhebung prüfen: Beispiele jeder Sprache, dazu Unsinn und Halbfertiges |
+| `tests/tree_test.c` | ganze Ordner über SFTP übertragen, gegen einen Server im Arbeitsspeicher: an jeder Stelle abgebrochen, Verbindung verloren, Speicher oder Datenträger voll – und nie darf eine halbe Datei als fertig gelten |
 | `tests/block_test.c` | Schreibsperre für interne Platten prüfen |
 | `tests/heap_test.c` | Kernel-Heap prüfen: zufälliges Anfordern und Freigeben, Verkettungen, voller Speicher |
 | `tests/js_test.c`, `tests/js/*.js`, `tests/js_oracle.js` | JavaScript-Maschine prüfen (auch mit ständiger Speicherbereinigung und mit verstümmelten Skripten); die Erwartungen prüft Node.js gegen, wenn es installiert ist |
@@ -1356,8 +1388,8 @@ aber nicht gegen Seitenkanäle gehärtet, und der Zufallsgenerator ist einfach
 gehalten. Naheliegende nächste Schritte:
 
 - Claudes Antworten Wort für Wort anzeigen (Streaming), Gespräche speichern
-- in der Dateiübertragung: ganze Ordner übertragen, Anmeldung mit Schlüsseldatei
-- im Editor: farbige Hervorhebung; im Browser Text auf der Seite markieren
+- in der Dateiübertragung: Anmeldung mit Schlüsseldatei, volle Ordner auf dem Server löschen
+- im Browser Text auf der Seite markieren
 - weitere Netzwerkkarten (Realtek), WLAN
 - User-Modus (Ring 3) mit Systemaufrufen und getrennten Adressräumen
 - Programme aus Dateien laden (ELF), mehrere Prozessorkerne

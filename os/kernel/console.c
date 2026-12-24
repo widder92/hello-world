@@ -66,6 +66,12 @@ int console_getchar(void)
     return con->getchar(con);
 }
 
+bool console_interrupted(void)
+{
+    console_t *con = current_console();
+    return con->interrupted && con->interrupted(con);
+}
+
 /* --- Formatierte Ausgabe ----------------------------------------------------- */
 
 typedef void (*out_fn)(char c, void *ctx);

@@ -123,6 +123,11 @@ int fs_copy(const char *from, const char *to);
  */
 bool fs_unique_path(const char *wanted, bool folder, char *out);
 
+/* Darf eine Datei oder ein Ordner so heißen? */
+bool fs_valid_name(const char *name);
+/* So viele Dateien und Ordner können noch dazukommen. */
+int fs_free_entries(void);
+
 /* So viele Dateien und Ordner ganz oben in diesem Ordner kann HelloOS nicht zeigen. */
 int fs_unseen(const char *folder, bool trashed);
 

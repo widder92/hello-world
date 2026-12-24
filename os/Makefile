@@ -166,8 +166,16 @@ check: | $(BUILD)
 	$(BUILD)/settings_test
 	cc -O1 -g -fsanitize=address,undefined -Wall -Wextra -Wno-builtin-declaration-mismatch \
 	    -include tests/host_cpu.h -o $(BUILD)/textedit_test tests/textedit_test.c \
-	    kernel/clipboard.c kernel/string.c
+	    kernel/highlight.c kernel/clipboard.c kernel/string.c
 	$(BUILD)/textedit_test
+	cc -O1 -g -fsanitize=address,undefined -Wall -Wextra -Wno-builtin-declaration-mismatch \
+	    -include tests/host_cpu.h -o $(BUILD)/highlight_test tests/highlight_test.c \
+	    kernel/string.c
+	$(BUILD)/highlight_test
+	cc -O1 -g -fsanitize=address,undefined -Wall -Wextra -Wno-builtin-declaration-mismatch \
+	    -Wno-format -include tests/host_cpu.h -o $(BUILD)/tree_test tests/tree_test.c \
+	    kernel/sftp_tree.c kernel/sftp.c kernel/fs.c
+	$(BUILD)/tree_test
 	cc -O1 -g -fsanitize=address,undefined -Wall -Wextra -o $(BUILD)/hid_test \
 	    tests/hid_test.c kernel/hid.c
 	$(BUILD)/hid_test

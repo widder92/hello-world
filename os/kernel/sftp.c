@@ -263,6 +263,7 @@ static void take_attributes(reader_t *r, sftp_entry_t *entry)
         uint32_t mode = take_u32(r) & 0170000;
         entry->directory = mode == 0040000;
         entry->link = mode == 0120000;
+        entry->special = mode != 0 && mode != 0040000 && mode != 0100000 && mode != 0120000;
     }
     if (flags & ATTR_TIMES) {
         take_u32(r);
@@ -370,9 +371,10 @@ bool sftp_realpath(sftp_t *s, const char *path, char *out, size_t size)
     return true;
 }
 
-static bool stat_path(sftp_t *s, const char *path, sftp_entry_t *entry)
+bool sftp_stat(sftp_t *s, const char *path, sftp_entry_t *entry)
 {
     reader_t r;
+    memset(entry, 0, sizeof(*entry));
     uint32_t id = begin(s, FXP_STAT);
     add_text(s, path);
     if (!transact(s, id, FXP_ATTRS, &r))
@@ -506,10 +508,10 @@ bool sftp_list(sftp_t *s, const char *path, sftp_entry_t **entries, int *count)
             continue;
         char target[1024];
         sftp_entry_t info;
-        memset(&info, 0, sizeof(info));
         sftp_join(path, list[i].name, target, sizeof(target));
-        if (stat_path(s, target, &info)) {
+        if (sftp_stat(s, target, &info)) {
             list[i].directory = info.directory;
+            list[i].special = info.special;
             list[i].size = info.size;
         }
     }
@@ -549,11 +551,11 @@ bool sftp_download(sftp_t *s, const char *path, size_t max, char **data,
 
     *data = NULL;
     *size = 0;
-    memset(&info, 0, sizeof(info));
-    if (!stat_path(s, path, &info))
+    if (!sftp_stat(s, path, &info))
         return false;
-    if (info.directory) {
-        strlcpy(s->error, "Das ist ein Ordner", sizeof(s->error));
+    if (info.directory || info.special) {
+        strlcpy(s->error, info.directory ? "Das ist ein Ordner" : "Das ist keine Datei",
+                sizeof(s->error));
         return false;
     }
     if (info.size > max) {
@@ -619,8 +621,10 @@ bool sftp_download(sftp_t *s, const char *path, size_t max, char **data,
         }
         memcpy(buffer + len, chunk, chunk_len);
         len += chunk_len;
-        if (progress)
-            progress(ctx, len, info.size);
+        if (progress && !progress(ctx, len, info.size)) {
+            strlcpy(s->error, "Abgebrochen", sizeof(s->error));
+            ok = false;
+        }
     }
 
     if (!s->dead) {
@@ -640,7 +644,7 @@ bool sftp_download(sftp_t *s, const char *path, size_t max, char **data,
     return true;
 }
 
-bool sftp_upload(sftp_t *s, const char *path, const void *data, size_t size,
+bool sftp_upload(sftp_t *s, const char *path, const void *data, size_t size, bool fresh,
                  sftp_progress_t progress, void *ctx)
 {
     uint8_t handle[HANDLE_MAX];
@@ -679,21 +683,24 @@ bool sftp_upload(sftp_t *s, const char *path, const void *data, size_t size,
         reader_t r;
         if (!receive(s, &type, &got, &r)) {
             ok = false;
-        } else if (type != FXP_STATUS) {
+            break;
+        }
+        waiting--;
+        /* Bestätigt ist alles bis auf die noch offenen (vollen) Stücke. */
+        const size_t confirmed = sent - (size_t)waiting * WRITE_CHUNK;
+        if (type != FXP_STATUS) {
             ok = broken(s, "Unerwartete Antwort des Servers");
         } else if (!status_ok(s, &r, false)) {
             ok = false;
-        } else {
-            waiting--;
-            /* Bestätigt ist alles bis auf die noch offenen (vollen) Stücke. */
-            if (progress)
-                progress(ctx, sent - (size_t)waiting * WRITE_CHUNK, size);
+        } else if (progress && !progress(ctx, confirmed, size)) {
+            strlcpy(s->error, "Abgebrochen", sizeof(s->error));
+            ok = false;
         }
     }
     /* Nach einem Fehler stehen noch Antworten aus - die Verbindung wäre aus dem Tritt. */
     char keep[sizeof(s->error)];
     strlcpy(keep, s->error, sizeof(keep));
-    while (!s->dead && !ok && waiting > 1) {
+    while (!s->dead && !ok && waiting > 0) {
         uint8_t type;
         uint32_t got;
         reader_t r;
@@ -703,8 +710,12 @@ bool sftp_upload(sftp_t *s, const char *path, const void *data, size_t size,
     }
     if (!s->dead) {
         bool closed = close_handle(s, handle, handle_len);
-        if (ok && !closed)
-            return false;               /* Fehler beim Abschließen der Datei */
+        if (ok && !closed) {            /* erst beim Abschließen zeigt sich der Fehler */
+            strlcpy(keep, s->error, sizeof(keep));
+            ok = false;
+        }
+        if (!ok && fresh && !s->dead)
+            sftp_remove(s, path);
     }
     if (!ok)
         strlcpy(s->error, keep, sizeof(s->error));

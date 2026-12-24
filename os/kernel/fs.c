@@ -186,7 +186,7 @@ static file_t *next_inside(const char *folder, bool trashed, int *index)
 }
 
 /* Erlaubt ist, was auch auf dem Stick (FAT32) und unter Windows geht. */
-static bool valid_name(const char *name)
+bool fs_valid_name(const char *name)
 {
     size_t len = strlen(name);
     if (len == 0 || len >= FS_NAME_MAX || name[0] == '.' || name[0] == ' ' ||
@@ -212,7 +212,7 @@ static int place_for(const char *path, bool trashed, char *out)
     const char *name = fs_base_name(path), *in = "";
     if (strlen(path) >= FS_PATH_MAX)
         return FS_ERR_LONG;
-    if (!valid_name(name))
+    if (!fs_valid_name(name))
         return FS_ERR_NAME;
     fs_parent(path, folder);
     if (name != path) {
@@ -258,6 +258,14 @@ void fs_trash_origin(int index, char *out)
     if (f && f->origin)
         strlcpy(out, f->origin, FS_PATH_MAX);
     irq_restore(flags);
+}
+
+int fs_free_entries(void)
+{
+    int n = 0;
+    for (int i = 0; i < FS_MAX_FILES; i++)
+        n += !files[i].used;
+    return n;
 }
 
 int fs_unseen(const char *folder, bool trashed)

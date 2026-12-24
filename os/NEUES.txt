@@ -1,27 +1,26 @@
+HelloOS 0.32
+- Texteditor in Farbe: Schlüsselwörter, Texte, Zahlen, Kommentare und HTML-Tags heben sich voneinander ab - in HTML, CSS, JavaScript, PHP, Python, C, SQL, JSON, Markdown und weiteren. Die Sprache erkennt er an der Endung des Dateinamens.
+- Dateiübertragung: ganze Ordner hoch- und herunterladen, mit den Knöpfen oder durch Ziehen, auch direkt auf einen Ordner des Servers. Gibt es am Ziel schon etwas, wählst du einmal für alle: ersetzen, überspringen oder abbrechen. Abbrechen geht auch mittendrin. Im Terminal: sftp, dann get und put.
+- Noch nicht möglich: Text auf Webseiten markieren. Dateien, deren Name mit einem Punkt beginnt (.htaccess), kommen nur unter anderem Namen vom Server. Windows-Programme laufen nicht.
+
 HelloOS 0.31
-- Texteditor: Suchen und Ersetzen mit Strg+H, einzeln oder alles auf einmal - Strg+Z nimmt auch das zurück. Die Leiste unter dem Text zählt die Fundstellen; der Knopf "Aa" beachtet Groß- und Kleinschreibung.
-- Dateien von Fenster zu Fenster ziehen: in einen anderen Ordner (mit Strg als Kopie), in den Papierkorb, in Editor, Bildanzeige, Terminal oder Claude. Am Zeiger steht, was beim Loslassen geschieht; Esc bricht ab.
-- Dateiübertragung: Hochladen durch Ziehen, auch mehrere Dateien auf einmal; ebenso holst du eine Datei vom Server.
-- Noch nicht möglich: Text auf Webseiten markieren, ganze Ordner mit einem Server austauschen. Windows-Programme laufen nicht.
+- Texteditor: Suchen und Ersetzen mit Strg+H, einzeln oder alles auf einmal - Strg+Z nimmt auch das zurück.
+- Dateien von Fenster zu Fenster ziehen: in einen anderen Ordner (mit Strg als Kopie), in den Papierkorb, in Editor, Bildanzeige, Terminal, Claude oder Dateiübertragung. Am Zeiger steht, was beim Loslassen geschieht; Esc bricht ab.
 
 HelloOS 0.30
-- Texteditor: Markieren mit der Maus oder mit Umschalt und Pfeiltasten, Ausschneiden, Kopieren und Einfügen (Strg+X, Strg+C, Strg+V), Rückgängig und Wiederholen (Strg+Z, Strg+Y), Suchen (Strg+F, weiter mit F3). Tab rückt markierte Zeilen ein, Umschalt+Tab wieder aus; die rechte Maustaste öffnet ein Menü.
-- Die Zwischenablage gilt überall: Text wandert zwischen Editor, Browser (Adresszeile und Formulare), Terminal, Claude und Dateiübertragung. Im Terminal markierst du mit der Maus.
-- "Dateien": mehreres auf einmal markieren - mit Strg oder Umschalt beim Klicken, mit Strg+A oder indem du neben den Namen einen Rahmen ziehst - und zusammen verschieben, kopieren, löschen oder zurückholen. Ziehen mit Strg kopiert.
-- Geändert: Das Mausrad rollt im Editor den Text; die Schreibmarke bleibt, wo sie ist.
+- Texteditor: Markieren mit der Maus oder mit Umschalt und Pfeiltasten, Ausschneiden, Kopieren und Einfügen (Strg+X, Strg+C, Strg+V), Rückgängig und Wiederholen (Strg+Z, Strg+Y), Suchen (Strg+F).
+- Die Zwischenablage gilt überall: Text wandert zwischen Editor, Browser, Terminal, Claude und Dateiübertragung.
+- "Dateien": mehreres auf einmal markieren - mit Strg oder Umschalt beim Klicken, mit Strg+A oder mit einem Rahmen - und zusammen verschieben, kopieren oder löschen.
 
 HelloOS 0.29
-- Ordner: In "Dateien" legst du Ordner an, auch ineinander. Dateien und Ordner verschiebst du durch Ziehen mit der Maus oder mit Strg+X und Strg+V; der Pfad oben und die Ordner links führen zurück. Auch Texteditor, Bildanzeige und Dateiübertragung kennen Ordner.
-- Neues Programm "Einstellungen" (F10 oder Windows+I): Hintergrund als Farbverlauf oder eigenes Bild, Lautstärke, Mauszeiger und Doppelklick, Maustasten für Linkshänder, Tastatur, Uhrzeit, Netzwerk, Speicherplatz, Updates. Alles bleibt nach dem Neustart erhalten - auch die Tastaturbelegung.
-- Geht die Uhr falsch? Ein Klick auf die Uhr führt zur passenden Einstellung.
-- Namen dürfen jetzt Leerzeichen enthalten und länger sein, und es passen 1024 statt 256 Dateien hinein. Ordner, die du unter Windows in DATEIEN angelegt hast, erscheinen von selbst.
-- Papierkorb: nimmt auch ganze Ordner auf und bringt alles dorthin zurück, wo es lag.
-- Terminal: cd, mkdir, mv (verschieben) und cp (kopieren). Namen mit Leerzeichen stehen in Anführungszeichen.
+- Ordner: In "Dateien" legst du Ordner an, auch ineinander, und verschiebst alles durch Ziehen oder mit Strg+X und Strg+V. Auch Editor, Bildanzeige und Terminal (cd, mkdir, mv, cp) kennen Ordner.
+- Neues Programm "Einstellungen" (F10 oder Windows+I): Hintergrund, Lautstärke, Maus, Tastatur, Uhrzeit, Netzwerk, Speicherplatz, Updates. Alles bleibt nach dem Neustart erhalten.
+- Namen dürfen Leerzeichen enthalten, und es passen 1024 statt 256 Dateien hinein.
 
 HelloOS 0.28
-- Der Desktop hat jetzt Symbole: Dateien, Papierkorb, Browser, Texteditor, Malen, Claude, Terminal. Doppelklick öffnet sie, ein Rechtsklick auf den Desktop zeigt ein Menü.
-- Neues Programm "Dateien" (F9): alle eigenen Dateien als Liste zum Sortieren - öffnen, anlegen, umbenennen, kopieren, löschen, mit Rechtsklick-Menü und den gewohnten Tasten (F2, Entf, Strg+C, Strg+V).
-- Papierkorb: Was du in "Dateien" löschst, landet erst dort und lässt sich zurückholen, auch nach einem Neustart. Endgültig weg ist es erst nach "Papierkorb leeren". Im Terminal: papierkorb und ren (umbenennen); rm löscht weiterhin sofort.
-- Bilder ansehen: Ein Doppelklick auf eine Bilddatei (PNG, JPEG, GIF) zeigt sie im eigenen Fenster, mit den Pfeiltasten geht es zum nächsten.
-- Fenster lassen sich minimieren, an allen Kanten und Ecken in der Größe ziehen und an den Bildschirmrand schieben: links oder rechts füllen sie die halbe Fläche, oben die ganze. Mit der Windows-Taste: +D zeigt den Desktop, +E die Dateien, +Pfeiltasten ordnen das Fenster an.
-- Geändert: Beim Start öffnet sich kein Terminal mehr von selbst (Symbol auf dem Desktop oder F1), und die Uhr in der Taskleiste zeigt keine Sekunden mehr, dafür das Datum.
+- Der Desktop hat Symbole: Doppelklick öffnet sie, ein Rechtsklick auf den Desktop zeigt ein Menü.
+- Neues Programm "Dateien" (F9): öffnen, anlegen, umbenennen, kopieren, löschen, mit den gewohnten Tasten.
+- Papierkorb: Was du in "Dateien" löschst, lässt sich zurückholen, bis du ihn leerst.
+- Bilder ansehen: Ein Doppelklick auf PNG, JPEG oder GIF zeigt sie im eigenen Fenster.
+- Fenster lassen sich minimieren, in der Größe ziehen und an den Bildschirmrand schieben. Mit der Windows-Taste: +D zeigt den Desktop, +E die Dateien, +Pfeiltasten ordnen das Fenster an.
+- Geändert: Beim Start öffnet sich kein Terminal mehr von selbst (Symbol auf dem Desktop oder F1).

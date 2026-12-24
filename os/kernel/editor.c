@@ -106,6 +106,7 @@ static void set_path(editor_t *e, const char *path)
 {
     strlcpy(e->path, path, sizeof(e->path));
     window_set_title(e->window, fs_base_name(e->path));
+    textedit_highlight(&e->edit, highlight_language(fs_base_name(e->path)));
 }
 
 static void show_folder(editor_t *e, const char *folder);

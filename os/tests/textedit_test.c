@@ -48,6 +48,7 @@ int ksnprintf(char *buf, size_t size, const char *fmt, ...)
 /* Statt zu zeichnen, wird notiert, was wo erscheint. */
 static char screen[40][100];
 static bool marked[40][100];
+static color_t tint[40][100];
 static int cursors, cursor_row, cursor_column;
 void gfx_fill(surface_t *s, int x, int y, int w, int h, color_t color)
 {
@@ -63,8 +64,9 @@ void gfx_fill(surface_t *s, int x, int y, int w, int h, color_t color)
 }
 void gfx_glyph(surface_t *s, int x, int y, uint32_t cp, color_t color, bool bold)
 {
-    (void)s; (void)color; (void)bold;
+    (void)s;
     screen[(y - 4) / TEXTEDIT_LINE_H][(x - PAD) / FONT_W] = cp < 128 ? (char)cp : '#';
+    tint[(y - 4) / TEXTEDIT_LINE_H][(x - PAD) / FONT_W] = color + bold;
 }
 int gfx_text(surface_t *s, int x, int y, const char *text, color_t color, bool bold)
 {
@@ -84,6 +86,7 @@ static void paint(const textedit_t *t)
 {
     memset(screen, ' ', sizeof(screen));
     memset(marked, 0, sizeof(marked));
+    memset(tint, 0, sizeof(tint));
     cursors = 0;
     textedit_draw(t, NULL, 0, 0, false);
 }
@@ -619,6 +622,127 @@ static void test_mouse(void)
     textedit_free(&t);
 }
 
+/* Welche Farbe hat das Zeichen in dieser Zeile und Spalte? */
+static bool has_ink(int row, int column, ink_t ink)
+{
+    return tint[row][column] == inks[ink].color + inks[ink].bold;
+}
+
+static void test_colours(void)
+{
+    textedit_t t = { 0 };
+    start(&t, "int a = 1; /* b\n\tc */ return \"\xC3\xA4\\n\";\n\n// d");
+    paint(&t);
+    CHECK(has_ink(0, 0, INK_TEXT) && has_ink(0, 11, INK_TEXT));
+    textedit_highlight(&t, LANG_C);
+    paint(&t);
+    CHECK(has_ink(0, 0, INK_TYPE) && has_ink(0, 4, INK_TEXT) && has_ink(0, 8, INK_NUMBER));
+    CHECK(has_ink(0, 11, INK_COMMENT) && has_ink(1, 4, INK_COMMENT) && has_ink(1, 7, INK_COMMENT));
+    CHECK(has_ink(1, 9, INK_KEYWORD) && has_ink(1, 16, INK_STRING) && has_ink(1, 17, INK_STRING));
+    CHECK(has_ink(1, 20, INK_STRING) && has_ink(1, 21, INK_TEXT) && has_ink(3, 0, INK_COMMENT));
+
+    /* Waagerecht gerollt, mit Markierung */
+    t.left = 5;
+    ctrl(&t, 'a');
+    paint(&t);
+    CHECK(marked[0][0] && has_ink(0, 3, INK_NUMBER) && has_ink(0, 6, INK_COMMENT));
+    t.left = 0;
+    textedit_press(&t, X(0), Y(1), 1, false);
+    textedit_scroll(&t, 1);             /* geht nicht: Alles passt hinein */
+    textedit_resize(&t, 60, 2);
+    textedit_scroll(&t, 1);
+    paint(&t);
+    CHECK(has_ink(0, 4, INK_COMMENT) && has_ink(0, 9, INK_KEYWORD));
+
+    /* Eine Änderung weiter oben färbt um; Rückgängig stellt es wieder her. */
+    textedit_press(&t, X(0), Y(0), 1, false);
+    keys(&t, KEY_UP, 0, 1);
+    keys(&t, KEY_END, 0, 1);
+    keys(&t, '\b', 0, 4);
+    textedit_scroll(&t, 1);
+    paint(&t);
+    CHECK(has_ink(0, 4, INK_TEXT));
+    ctrl(&t, 'z');
+    textedit_scroll(&t, 1);
+    paint(&t);
+    CHECK(has_ink(0, 4, INK_COMMENT));
+
+    /* Ein neuer Text beginnt von vorn, ohne Sprache ist alles einfarbig. */
+    textedit_set(&t, "int */ 1", 8);
+    paint(&t);
+    CHECK(has_ink(0, 0, INK_TYPE) && has_ink(0, 7, INK_NUMBER));
+    textedit_highlight(&t, LANG_NONE);
+    paint(&t);
+    CHECK(!t.colours && has_ink(0, 0, INK_TEXT));
+    memory_left = 0;
+    textedit_highlight(&t, LANG_C);
+    memory_left = -1;
+    paint(&t);
+    CHECK(!t.colours && has_ink(0, 0, INK_TEXT));
+
+    /*
+     * Lange Texte: Was unterwegs gemerkt wurde, muss nach jeder Änderung
+     * dieselben Farben ergeben wie ein Neuanfang.
+     */
+    static const char *const lines[] = {
+        "int a = b / 2;\n", "/* Anfang\n", "Ende */ return 1;\n", "x = \"text\";\n", "\n",
+        "// Zeile\n", "sehr lange Zeile mit vielen Wörtern und 12345 Zahlen darin, die weitergeht\n",
+    };
+    const size_t size = 300000;
+    char *text = malloc(size + 200);
+    for (int round = 0; round < 12; round++) {
+        size_t len = 0;
+        srand((unsigned)round);
+        while (len < size) {
+            const char *line = lines[rand() % 200 ? rand() % 7 : 1];
+            memcpy(text + len, line, strlen(line));
+            len += strlen(line);
+        }
+        start(&t, "");
+        textedit_highlight(&t, round % 2 ? LANG_JS : LANG_C);
+        textedit_set(&t, text, len);
+        for (int step = 0; step < 60; step++) {
+            static color_t before[40][100];
+            static const char *const typed[] = { "/*", "*/", "`", "\"", "x\n", "\n\n" };
+            size_t at = line_start(&t, (size_t)rand() % t.len);
+            if (rand() % 3 == 0) {
+                t.cursor = t.anchor = at;
+                if (rand() % 3 == 0)
+                    ctrl(&t, rand() % 2 ? 'z' : 'y');
+                else if (rand() % 2)
+                    t.anchor = at + (size_t)rand() % (t.len - at) % 40000;
+                const char *add = typed[rand() % 6];
+                textedit_insert(&t, add, strlen(add));
+            }
+            t.top = line_start(&t, rand() % 3 ? (size_t)rand() % t.len : t.top);
+            paint(&t);
+            memcpy(before, tint, sizeof(before));
+            for (int i = 1; i < t.colours->count; i++)
+                CHECK(t.colours->mark[i].at > t.colours->mark[i - 1].at &&
+                      t.colours->mark[i].at >= (size_t)i * MARK_EVERY &&
+                      t.text[t.colours->mark[i].at - 1] == '\n');
+            const int count = t.colours->count;
+            t.colours->count = 1;
+            paint(&t);
+            CHECK(memcmp(before, tint, sizeof(before)) == 0);
+            CHECK(t.colours->count <= count && t.colours->count >= (int)(t.top / MARK_EVERY));
+        }
+    }
+    /* Eine einzige riesige Zeile: Ihre Farben kosten höchstens einen Durchgang. */
+    memset(text, 'a', size);
+    memcpy(text, "/*", 2);
+    textedit_set(&t, text, size);
+    t.left = (int)size - 10;
+    paint(&t);
+    CHECK(has_ink(0, 0, INK_COMMENT) && t.colours->count == 1);
+    keys(&t, '\n', 0, 1);
+    t.top = line_start(&t, t.len);
+    paint(&t);
+    free(text);
+    textedit_free(&t);
+    CHECK(!t.colours);
+}
+
 static void test_limits(void)
 {
     textedit_t t = { 0 };
@@ -802,6 +926,7 @@ int main(void)
     test_find();
     test_replace();
     test_mouse();
+    test_colours();
     test_limits();
     test_random();
     printf("Textfeld und Zwischenablage: %d Prüfungen, %d Fehler\n", checks, failures);

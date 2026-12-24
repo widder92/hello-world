@@ -16,6 +16,22 @@
 #define C_LINE       RGB(240, 244, 252)         /* Zeile mit der Schreibmarke */
 #define C_MARKED     RGB(176, 206, 248)
 
+static const struct {
+    color_t color;
+    bool bold;
+} inks[INKS] = {
+    [INK_TEXT]    = { C_TEXT, false },
+    [INK_COMMENT] = { RGB(104, 112, 108), false },
+    [INK_KEYWORD] = { RGB(26, 76, 190), false },
+    [INK_STRING]  = { RGB(24, 112, 52), false },
+    [INK_NUMBER]  = { RGB(176, 72, 0), false },
+    [INK_TAG]     = { RGB(164, 28, 72), false },
+    [INK_NAME]    = { RGB(116, 74, 8), false },
+    [INK_TYPE]    = { RGB(0, 106, 122), false },
+    [INK_HEADING] = { RGB(26, 76, 190), true },
+    [INK_STRONG]  = { C_TEXT, true },
+};
+
 /*
  * Ein Schritt im Verlauf: An der Stelle at stand removed, dann added. Getipptes
  * und mit der Rücktaste Gelöschtes wächst im selben Schritt weiter, bis die
@@ -161,6 +177,50 @@ static bool record(textedit_t *t, size_t from, size_t to, const char *added, siz
     return true;
 }
 
+/* --- Farben ------------------------------------------------------------------------------- */
+
+/*
+ * Wie eine Zeile zu färben ist, hängt von allem davor ab - vielleicht hat weit
+ * oben ein Kommentar begonnen. Damit das Zeichnen nicht jedes Mal vom Anfang
+ * des Texts ausgeht, steht hier alle paar Kilobyte, wie es dort aussah.
+ */
+#define MARKS       256
+#define MARK_EVERY  (TEXTEDIT_MAX / MARKS)
+
+struct edit_colours {
+    language_t language;
+    int count;                                  /* so viele gelten, mindestens die erste */
+    struct {
+        size_t at;                              /* die erste Zeile ab i * MARK_EVERY */
+        highlight_t state;
+    } mark[MARKS];
+};
+
+/* Ab from ist der Text ein anderer: Was dahinter gemerkt war, stimmt nicht mehr. */
+static void forget_colours(textedit_t *t, size_t from)
+{
+    struct edit_colours *c = t->colours;
+    while (c && c->count > 1 && c->mark[c->count - 1].at > from)
+        c->count--;
+}
+
+void textedit_highlight(textedit_t *t, language_t language)
+{
+    if (language == LANG_NONE) {
+        kfree(t->colours);
+        t->colours = NULL;
+        return;
+    }
+    if (!t->colours)
+        t->colours = kmalloc(sizeof(*t->colours));
+    if (!t->colours)
+        return;
+    t->colours->language = language;
+    t->colours->count = 1;
+    t->colours->mark[0].at = 0;
+    highlight_begin(&t->colours->mark[0].state, language);
+}
+
 /* --- Anfang und Ende ---------------------------------------------------------------------- */
 
 void textedit_init(textedit_t *t, int columns, int rows)
@@ -174,7 +234,9 @@ void textedit_free(textedit_t *t)
 {
     forget_all(t);
     kfree(t->text);
+    kfree(t->colours);
     t->text = NULL;
+    t->colours = NULL;
     t->len = t->capacity = 0;
     t->cursor = t->anchor = t->top = 0;
 }
@@ -194,6 +256,7 @@ void textedit_adopt(textedit_t *t, char *text, size_t len, size_t capacity)
     t->unit_from = t->unit_to = 0;
     t->state = ++t->last_state;
     forget_all(t);
+    forget_colours(t, 0);
     textedit_saved(t);
 }
 
@@ -430,6 +493,7 @@ static void swap_bytes(textedit_t *t, size_t from, size_t to, const char *bytes,
     if (n)
         memcpy(t->text + from, bytes, n);
     t->len = t->len - (to - from) + n;
+    forget_colours(t, from);
 }
 
 /* Rückt den Anfang des Ausschnitts zurecht, wenn sich der Text davor geändert hat. */
@@ -1080,6 +1144,31 @@ int textedit_height(const textedit_t *t)
     return t->rows * TEXTEDIT_LINE_H + 8;
 }
 
+/* Der Zustand am Anfang der Zeile start */
+static highlight_t colours_at(const textedit_t *t, size_t start)
+{
+    struct edit_colours *c = t->colours;
+    int i = c->count - 1;
+    while (i > 0 && c->mark[i].at > start)
+        i--;
+    size_t p = c->mark[i].at;
+    highlight_t state = c->mark[i].state;
+
+    while (p < start) {
+        const char *at = t->text + p, *end = t->text + line_end(t, p);
+        ink_t ink;
+        while (at < end)
+            at += highlight_next(&state, at, end, &ink);
+        highlight_newline(&state);
+        p = (size_t)(end - t->text) + 1;
+        while (c->count < MARKS && p >= (size_t)c->count * MARK_EVERY) {
+            c->mark[c->count].at = p;
+            c->mark[c->count++].state = state;
+        }
+    }
+    return state;
+}
+
 void textedit_draw(const textedit_t *t, surface_t *s, int x, int y, bool numbers)
 {
     int gutter = numbers ? GUTTER : 0;
@@ -1089,6 +1178,9 @@ void textedit_draw(const textedit_t *t, surface_t *s, int x, int y, bool numbers
     int number = line_number(t, t->top) + 1;
     size_t p = t->top, from, to;
     const bool marked = textedit_selection(t, &from, &to);
+    highlight_t state;
+    if (t->colours)
+        state = colours_at(t, t->top);
 
     gfx_fill(s, x, y, width, height, C_BACKGROUND);
     if (numbers)
@@ -1108,8 +1200,12 @@ void textedit_draw(const textedit_t *t, surface_t *s, int x, int y, bool numbers
         int column = 0;
         const char *text = t->text + p;
         const char *end = t->text + line_end(t, p);
+        const char *piece = t->colours ? text : end;    /* so weit gilt ink */
+        ink_t ink = INK_TEXT;
         while (text < end) {
             size_t pos = (size_t)(text - t->text);
+            while (piece <= text && piece < end)
+                piece += highlight_next(&state, piece, end, &ink);
             uint32_t cp = utf8_next(&text);
             int cells = cp == '\t' ? TAB - column % TAB : 1;
             for (int i = 0; i < cells; i++, column++) {
@@ -1119,11 +1215,13 @@ void textedit_draw(const textedit_t *t, surface_t *s, int x, int y, bool numbers
                 if (pos >= from && pos < to)
                     gfx_fill(s, cell_x, line_y, FONT_W, TEXTEDIT_LINE_H, C_MARKED);
                 if (cp != '\t')
-                    gfx_glyph(s, cell_x, line_y, cp, C_TEXT, false);
+                    gfx_glyph(s, cell_x, line_y, cp, inks[ink].color, inks[ink].bold);
                 if (pos == t->cursor && i == 0)
                     gfx_fill(s, cell_x, line_y, 2, FONT_H, C_TEXT);
             }
         }
+        if (t->colours)
+            highlight_newline(&state);
         size_t at_end = (size_t)(end - t->text);
         int end_x = text_x + (column - t->left) * FONT_W;
         /* Ein markierter Zeilenwechsel ist als halbes Zeichen zu sehen. */

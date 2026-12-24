@@ -3,9 +3,10 @@
  * dem Server (über SFTP, siehe sftp.h). Was dauert - verbinden, auflisten,
  * übertragen -, erledigt ein Helfer-Task, damit das Fenster bedienbar bleibt.
  *
- * Übertragen wird auch durch Ziehen (siehe gui.h): eigene Dateien, auch aus
- * anderen Fenstern, auf die rechte Seite, Dateien vom Server in einen eigenen
- * Ordner - links oder in einem Fenster "Dateien".
+ * Übertragen werden Dateien und ganze Ordner (siehe sftp_tree.h), mit den
+ * Schaltflächen oder durch Ziehen (siehe gui.h): Eigenes, auch aus anderen
+ * Fenstern, auf die rechte Seite, etwas vom Server in einen eigenen Ordner -
+ * links oder in einem Fenster "Dateien".
  */
 #include "apps.h"
 #include "console.h"
@@ -15,7 +16,7 @@
 #include "listing.h"
 #include "memory.h"
 #include "settings.h"
-#include "sftp.h"
+#include "sftp_tree.h"
 #include "storage.h"
 #include "sound.h"
 #include "string.h"
@@ -66,10 +67,12 @@ typedef enum {
 
 typedef enum {
     PROMPT_NONE,
-    PROMPT_TRUST,                       /* Helfer wartet: Serverschlüssel annehmen? */
+    PROMPT_WAIT,                        /* der Helfer hat etwas gefragt und wartet */
     PROMPT_CONFIRM,                     /* Rückfrage vor einer Aktion */
     PROMPT_NAME,                        /* Name für einen neuen Ordner */
 } prompt_t;
+
+typedef enum { ANSWER_NONE, ANSWER_YES, ANSWER_NO, ANSWER_SKIP } answer_t;
 
 typedef struct {
     window_t *window;
@@ -100,23 +103,24 @@ typedef struct {
     bool busy;
     job_t job;
     char job_name[256];
-    char job_folder[FS_PATH_MAX];       /* der eigene Ordner, für den der Auftrag gilt */
     bool job_directory;
-    drag_t *queue;                      /* Dateien, die nacheinander hochgeladen werden ... */
-    const char *queue_next;             /* ... ab hier stehen sie noch aus */
-    int queue_done;
+    char *names;                        /* was übertragen wird, hinter jedem ein '\n' ... */
+    char job_folder[FS_PATH_MAX];       /* ... in oder aus diesem eigenen Ordner ... */
+    char job_remote[1024];              /* ... und diesem auf dem Server */
+    bool cancel;                        /* der Benutzer hat genug */
+    int file, files;                    /* die wievielte Datei von wie vielen */
     uint64_t progress_done, progress_total;
     uint64_t busy_since;
 
-    char status[200];
+    char status[360];
     bool status_error;
 
     prompt_t prompt;
     char prompt_line[2][320];
     char prompt_yes[20];
-    job_t confirm_job;                  /* was nach "Ja" geschieht */
-    bool confirm_local;                 /* ... oder: eigene Datei löschen */
-    int trust_answer;                   /* 0 offen, 1 ja, 2 nein */
+    bool prompt_skip;                   /* auch "Überspringen" anbieten */
+    bool confirm_local;                 /* löschen, aber hier und nicht auf dem Server */
+    answer_t answer;                    /* für den Helfer */
     char input[64];
     size_t input_len;
 
@@ -140,11 +144,35 @@ static void set_status(app_t *app, bool error, const char *fmt, ...)
 
 /* --- Helfer-Task ------------------------------------------------------------------------- */
 
-static void progress(void *ctx, uint64_t done, uint64_t total)
+static bool watch(void *ctx, const tree_t *t)
 {
     app_t *app = ctx;
-    app->progress_done = done;
-    app->progress_total = total;
+    if (t->now) {
+        strlcpy(app->job_name, fs_base_name(t->now->there), sizeof(app->job_name));
+        const int file = t->done + t->kept + t->failed + 1;
+        app->file = file < t->files ? file : t->files;
+        app->files = t->files;
+        app->progress_done = t->bytes_done;
+        app->progress_total = t->bytes;
+    } else {
+        set_status(app, false, "Sehe nach, was dazugehört: %d gefunden", t->count);
+    }
+    return !app->cancel && !app->closing;
+}
+
+/* Stellt die Frage aus prompt_line und wartet, bis sie beantwortet ist. */
+static answer_t wait_for_answer(app_t *app, const char *yes, bool skip)
+{
+    strlcpy(app->prompt_yes, yes, sizeof(app->prompt_yes));
+    app->prompt_skip = skip;
+    app->answer = ANSWER_NONE;
+    app->prompt = PROMPT_WAIT;
+    sound_play(SOUND_NOTIFY);
+    while (app->answer == ANSWER_NONE && !app->closing)
+        task_sleep(50);
+    app->prompt = PROMPT_NONE;
+    app->busy_since = time_ms();
+    return app->answer == ANSWER_NONE ? ANSWER_NO : app->answer;
 }
 
 static bool trust(void *ctx, const char *server, const char *type,
@@ -156,14 +184,7 @@ static bool trust(void *ctx, const char *server, const char *type,
                       : "Erste Verbindung mit %s. Stimmt der Fingerabdruck (%s)?",
               server, type);
     strlcpy(app->prompt_line[1], fingerprint, sizeof(app->prompt_line[1]));
-    strlcpy(app->prompt_yes, changed ? "Trotzdem" : "Vertrauen", sizeof(app->prompt_yes));
-    app->trust_answer = 0;
-    app->prompt = PROMPT_TRUST;
-    sound_play(SOUND_NOTIFY);
-    while (app->trust_answer == 0 && !app->closing)
-        task_sleep(50);
-    app->prompt = PROMPT_NONE;
-    return app->trust_answer == 1;
+    return wait_for_answer(app, changed ? "Trotzdem" : "Vertrauen", false) == ANSWER_YES;
 }
 
 /* Liest einen Ordner und legt das Ergebnis für den Fenster-Task bereit. */
@@ -185,6 +206,41 @@ static bool load_directory(app_t *app, const char *path)
     return true;
 }
 
+/*
+ * Überträgt, was in names steht. Gibt es etwas davon am Ziel schon, wird einmal
+ * gefragt: ersetzen, überspringen oder ganz sein lassen.
+ */
+static void exchange(app_t *app, bool upload)
+{
+    tree_t t;
+    char text[sizeof(app->status)];
+    answer_t answer = ANSWER_YES;
+    bool good = false;
+
+    if (tree_plan(&t, app->sftp, upload, app->names, app->job_folder, app->job_remote, NULL, watch,
+                  app, text, sizeof(text))) {
+        if (t.existing > 0) {
+            tree_conflicts(&t, app->prompt_line[0], sizeof(app->prompt_line[0]));
+            strlcpy(app->prompt_line[1],
+                    upload ? "Was dort ersetzt wird, lässt sich nicht zurückholen."
+                           : "Die eigene Fassung wird beim Ersetzen überschrieben.",
+                    sizeof(app->prompt_line[1]));
+            answer = wait_for_answer(app, "Ersetzen", t.files > 1);
+        }
+        strlcpy(text, "Abgebrochen", sizeof(text));
+        if (answer != ANSWER_NO) {
+            tree_run(&t, app->sftp, answer == ANSWER_YES, watch, app);
+            good = tree_result(&t, text, sizeof(text));
+        }
+    }
+    tree_free(&t);
+    if (upload && answer != ANSWER_NO && sftp_alive(app->sftp))
+        load_directory(app, app->cwd);
+    set_status(app, !good, "%s", text);
+    if (!good && !app->cancel && answer != ANSWER_NO)
+        sound_play(SOUND_ERROR);
+}
+
 static void remember_server(const app_t *app)
 {
     char text[320];
@@ -196,7 +252,7 @@ static void remember_server(const app_t *app)
 static void worker(void *arg)
 {
     app_t *app = arg;
-    char path[1024], error[200], own[FS_PATH_MAX];
+    char path[1024], error[200];
     bool ok = false;
 
     switch (app->job) {
@@ -236,49 +292,11 @@ static void worker(void *arg)
         if (ok)
             set_status(app, false, "");
         break;
-    case JOB_DOWNLOAD: {
-        char *data;
-        size_t size;
-        sftp_join(app->cwd, app->job_name, path, sizeof(path));
-        ok = sftp_download(app->sftp, path, FS_FILE_MAX, &data, &size, progress, app);
-        if (!ok)
-            break;
-        int err = fs_join(app->job_folder, app->job_name, own)
-                      ? fs_write(own, data, size, false) : FS_ERR_LONG;
-        kfree(data);
-        if (err != FS_OK) {
-            set_status(app, true, "%s ließ sich hier nicht speichern: %s",
-                       app->job_name, fs_error_text(err));
-            ok = true;                  /* kein Fehler der Verbindung */
-            break;
-        }
-        const file_t *f = fs_find(own);
-        set_status(app, !(f && f->saved), f && f->saved
-                       ? "%s geholt (%zu Bytes)"
-                       : "%s geholt (%zu Bytes) - aber nur im Arbeitsspeicher, kein Datenträger",
-                   app->job_name, size);
+    case JOB_DOWNLOAD:
+    case JOB_UPLOAD:
+        exchange(app, app->job == JOB_UPLOAD);
+        ok = true;                      /* was schiefging, steht schon in der Statuszeile */
         break;
-    }
-    case JOB_UPLOAD: {
-        char *data;
-        size_t size;
-        int err = fs_join(app->job_folder, app->job_name, own) ? fs_read(own, &data, &size)
-                                                               : FS_ERR_LONG;
-        if (err != FS_OK) {
-            set_status(app, true, "%s lässt sich nicht lesen: %s", app->job_name,
-                       fs_error_text(err));
-            ok = true;
-            break;
-        }
-        sftp_join(app->cwd, app->job_name, path, sizeof(path));
-        ok = sftp_upload(app->sftp, path, data, size, progress, app);
-        kfree(data);
-        if (ok) {
-            set_status(app, false, "%s hochgeladen (%zu Bytes)", app->job_name, size);
-            ok = load_directory(app, app->cwd);
-        }
-        break;
-    }
     case JOB_DELETE:
         sftp_join(app->cwd, app->job_name, path, sizeof(path));
         ok = app->job_directory ? sftp_rmdir(app->sftp, path)
@@ -304,18 +322,20 @@ static void worker(void *arg)
     if (!ok && app->sftp) {
         set_status(app, true, "%s", sftp_error(app->sftp));
         sound_play(SOUND_ERROR);
-        if (!sftp_alive(app->sftp) || !app->connected) {
-            sftp_close(app->sftp);
-            app->sftp = NULL;
-            app->connected = false;
-            app->focus = F_HOST;
-        }
     }
+    if (app->sftp && (!sftp_alive(app->sftp) || !app->connected)) {
+        sftp_close(app->sftp);
+        app->sftp = NULL;
+        app->connected = false;
+        app->focus = F_HOST;
+    }
+    kfree(app->names);
+    app->names = NULL;
     app->progress_total = 0;
+    app->files = 0;
     app->busy = false;
 }
 
-/* Bei JOB_DOWNLOAD und JOB_UPLOAD steht der eigene Ordner dazu schon in job_folder. */
 static void start_job(app_t *app, job_t job, const char *name, bool directory)
 {
     if (app->busy)
@@ -324,12 +344,45 @@ static void start_job(app_t *app, job_t job, const char *name, bool directory)
     strlcpy(app->job_name, name ? name : "", sizeof(app->job_name));
     app->job_directory = directory;
     app->progress_done = app->progress_total = 0;
+    app->file = app->files = 0;
+    app->cancel = false;
     app->busy = true;
     app->busy_since = time_ms();
     if (task_create("uebertragung", worker, app, NULL) < 0) {
+        kfree(app->names);
+        app->names = NULL;
         app->busy = false;
         set_status(app, true, "Zu viele Tasks - bitte etwas schließen");
     }
+}
+
+/*
+ * Überträgt Dateien und ganze Ordner. names wie bei tree_plan(): beim Hochladen
+ * eigene Pfade, sonst Namen aus dem Ordner, der rechts zu sehen ist.
+ */
+static void start_exchange(app_t *app, bool upload, const char *names, const char *folder,
+                           const char *remote)
+{
+    if (app->busy)
+        return;
+    size_t size = strlen(names) + 1;
+    app->names = kmalloc(size);
+    if (!app->names) {
+        set_status(app, true, "Dafür reicht der Speicher nicht");
+        return;
+    }
+    memcpy(app->names, names, size);
+    strlcpy(app->job_folder, folder, sizeof(app->job_folder));
+    strlcpy(app->job_remote, remote, sizeof(app->job_remote));
+    set_status(app, false, "");
+    start_job(app, upload ? JOB_UPLOAD : JOB_DOWNLOAD, NULL, false);
+}
+
+/* Lässt sich das, was gerade läuft, abbrechen? */
+static bool can_cancel(const app_t *app)
+{
+    return app->busy && (app->job == JOB_UPLOAD || app->job == JOB_DOWNLOAD) &&
+           app->prompt == PROMPT_NONE && !app->cancel;
 }
 
 /* --- Listen ----------------------------------------------------------------------------------- */
@@ -446,14 +499,30 @@ static rect_t button_rect(const app_t *app, int i)
                      BUTTON_H);
 }
 
-static rect_t yes_rect(const app_t *app)
+/* Die Schaltflächen unten rechts, von rechts gezählt: 0 ist "Abbrechen". */
+static rect_t answer_rect(const app_t *app, int i)
 {
-    return rect_make(WIDTH - MARGIN - 110 - 6 - 110, STATUS_Y, 110, BUTTON_H);
+    return rect_make(WIDTH - MARGIN - 110 - i * 116, STATUS_Y, 110, BUTTON_H);
 }
 
 static rect_t no_rect(const app_t *app)
 {
-    return rect_make(WIDTH - MARGIN - 110, STATUS_Y, 110, BUTTON_H);
+    return answer_rect(app, 0);
+}
+
+static bool may_skip(const app_t *app)
+{
+    return app->prompt == PROMPT_WAIT && app->prompt_skip;
+}
+
+static rect_t skip_rect(const app_t *app)
+{
+    return answer_rect(app, 1);
+}
+
+static rect_t yes_rect(const app_t *app)
+{
+    return answer_rect(app, may_skip(app) ? 2 : 1);
 }
 
 /* Kürzt einen Text auf columns Zeichen; ".." zeigt, dass etwas fehlt. */
@@ -515,39 +584,44 @@ static rect_t pane_rect(const app_t *app, int pane)
     return rect_make(pane == FOCUS_LOCAL ? LEFT_X : RIGHT_X, LIST_Y - 2, PANE_W, LIST_H + 4);
 }
 
-/* Die Ordner unter diesen Pfaden: So etwas lässt sich nicht hochladen. */
-static bool has_folder(const char *paths)
-{
-    char path[FS_PATH_MAX];
-    while (fs_next_path(&paths, path)) {
-        if (fs_is_folder(path))
-            return true;
-    }
-    return false;
-}
-
 /*
  * Was geschieht mit dem, was hier losgelassen wird? Links kommt etwas vom
- * Server in den Ordner folder, rechts werden eigene Dateien hochgeladen.
+ * Server in einen eigenen Ordner, rechts wird Eigenes hochgeladen - jeweils in
+ * den Ordner, der zu sehen ist, oder in den, auf dessen Zeile der Zeiger steht.
  */
-typedef enum { DROP_NONE, DROP_DOWNLOAD, DROP_UPLOAD } drop_t;
+typedef struct {
+    enum { DROP_NONE, DROP_DOWNLOAD, DROP_UPLOAD } action;
+    char folder[1024];
+    rect_t where;                       /* das wird hervorgehoben */
+} target_t;
 
-static drop_t drop_at(const app_t *app, const drag_t *d, int x, int y, char *folder, rect_t *where)
+static void drop_at(const app_t *app, const drag_t *d, int x, int y, target_t *to)
 {
-    if (!app->connected || app->busy || app->queue || app->prompt != PROMPT_NONE)
-        return DROP_NONE;
-    *where = pane_rect(app, FOCUS_REMOTE);
-    if (rect_contains(*where, x, y))
-        return d->kind == DRAG_FILES && !has_folder(d->paths) ? DROP_UPLOAD : DROP_NONE;
-    *where = pane_rect(app, FOCUS_LOCAL);
-    if (!rect_contains(*where, x, y) || d->kind != DRAG_FOREIGN)
-        return DROP_NONE;
-    strlcpy(folder, app->folder, FS_PATH_MAX);
-    int row = y >= LIST_Y ? (y - LIST_Y) / ROW_H : ROWS;
-    const listed_t *f = row < ROWS ? local_entry(app, app->local_top + row) : NULL;
-    if (f && f->folder && fs_join(app->folder, f->name, folder))
-        *where = rect_make(LEFT_X + 1, LIST_Y + row * ROW_H, PANE_W - 2, ROW_H);
-    return DROP_DOWNLOAD;
+    to->action = DROP_NONE;
+    if (!app->connected || app->busy || app->prompt != PROMPT_NONE)
+        return;
+    const bool upload = d->kind == DRAG_FILES;
+    if (!upload && d->kind != DRAG_FOREIGN)
+        return;
+    to->where = pane_rect(app, upload ? FOCUS_REMOTE : FOCUS_LOCAL);
+    if (!rect_contains(to->where, x, y))
+        return;
+    to->action = upload ? DROP_UPLOAD : DROP_DOWNLOAD;
+    strlcpy(to->folder, upload ? app->cwd : app->folder, sizeof(to->folder));
+
+    const int row = y >= LIST_Y ? (y - LIST_Y) / ROW_H : ROWS;
+    bool into = false;
+    if (row < ROWS && upload) {
+        const sftp_entry_t *e = remote_entry(app, app->remote_top + row);
+        into = e && e->directory;
+        if (into)
+            sftp_join(app->cwd, e->name, to->folder, sizeof(to->folder));
+    } else if (row < ROWS) {
+        const listed_t *f = local_entry(app, app->local_top + row);
+        into = f && f->folder && fs_join(app->folder, f->name, to->folder);
+    }
+    if (into)
+        to->where = rect_make(to->where.x + 1, LIST_Y + row * ROW_H, PANE_W - 2, ROW_H);
 }
 
 static void draw(app_t *app)
@@ -643,10 +717,13 @@ static void draw(app_t *app)
                  "Die Verbindung läuft über SFTP - verschlüsselt.", C_MUTED, false);
     }
 
-    rect_t target;
-    if (app->over && drop_at(app, app->over, app->over_x, app->over_y, text, &target) != DROP_NONE) {
-        gfx_frame(s, target.x, target.y, target.w, target.h, C_FOCUS);
-        gfx_frame(s, target.x + 1, target.y + 1, target.w - 2, target.h - 2, C_FOCUS);
+    if (app->over) {
+        target_t to;
+        drop_at(app, app->over, app->over_x, app->over_y, &to);
+        if (to.action != DROP_NONE) {
+            gfx_frame(s, to.where.x, to.where.y, to.where.w, to.where.h, C_FOCUS);
+            gfx_frame(s, to.where.x + 1, to.where.y + 1, to.where.w - 2, to.where.h - 2, C_FOCUS);
+        }
     }
 
     for (int i = 0; i < BUTTONS; i++)
@@ -667,12 +744,23 @@ static void draw(app_t *app)
         fit(app->prompt_line[1], columns, text, sizeof(text));
         gfx_text(s, MARGIN, STATUS_Y + 16, text, C_TEXT, false);
         ui_button(s, yes_rect(app), app->prompt_yes, true);
+        if (may_skip(app))
+            ui_button(s, skip_rect(app), "Überspringen", false);
         ui_button(s, no_rect(app), "Abbrechen", false);
-    } else if (app->busy && app->progress_total > 0) {
-        int percent = (int)(app->progress_done * 100 / app->progress_total);
-        ksnprintf(text, sizeof(text), "%s: %d %%", app->job_name, percent);
+    } else if (app->busy && app->files > 0) {
+        const uint64_t total = app->progress_total;
+        const int percent = total ? (int)(app->progress_done * 100 / total) : 0;
+        char line[sizeof(app->job_name) + 60];
+        int n = 0;
+        if (app->files > 1)
+            n = ksnprintf(line, sizeof(line), "%d von %d: ", app->file, app->files);
+        strlcpy(line + n, app->job_name, sizeof(line) - (size_t)n);
+        fit(app->cancel ? "Wird abgebrochen ..." : line, (400 - 2 * MARGIN) / FONT_W - 6, text,
+            sizeof(text));
         gfx_text(s, MARGIN, STATUS_Y + 6, text, C_TEXT, false);
-        int bar = WIDTH - 400 - MARGIN;
+        ksnprintf(text, sizeof(text), "%d %%", percent);
+        gfx_text(s, 400 - MARGIN - gfx_text_width(text), STATUS_Y + 6, text, C_TEXT, false);
+        int bar = no_rect(app).x - MARGIN - 400;
         gfx_frame(s, 400, STATUS_Y + 8, bar, 12, C_BORDER);
         gfx_fill(s, 401, STATUS_Y + 9, (bar - 2) * percent / 100, 10, C_FOCUS);
     } else if (app->busy) {
@@ -682,11 +770,13 @@ static void draw(app_t *app)
         gfx_text(s, MARGIN, STATUS_Y + 6, text, C_TEXT, false);
     } else {
         fit(app->status[0] ? app->status
-                           : "Tab wechselt die Seite, Enter öffnet, Entf löscht. Ziehen überträgt.",
+                           : "Tab wechselt die Seite, Enter öffnet, Entf löscht. Ziehen überträgt, auch Ordner.",
             (WIDTH - 2 * MARGIN) / FONT_W, text, sizeof(text));
         gfx_text(s, MARGIN, STATUS_Y + 6, text,
                  !app->status[0] ? C_MUTED : app->status_error ? C_ERROR : C_GOOD, false);
     }
+    if (can_cancel(app))
+        ui_button(s, no_rect(app), "Abbrechen", false);
     window_invalidate(app->window, 0, 0, WIDTH, HEIGHT);
 }
 
@@ -697,16 +787,15 @@ static const listed_t *selected_local(const app_t *app)
     return local_entry(app, app->local_selected);
 }
 
-static void ask(app_t *app, job_t job, const char *yes, const char *line0,
-                const char *line1)
+/* Vor dem Löschen von job_name; erst nach einem Ja geht es in confirmed() weiter. */
+static void ask_delete(app_t *app, bool local, bool directory, const char *line0, const char *line1)
 {
     strlcpy(app->prompt_line[0], line0, sizeof(app->prompt_line[0]));
     strlcpy(app->prompt_line[1], line1, sizeof(app->prompt_line[1]));
-    strlcpy(app->prompt_yes, yes, sizeof(app->prompt_yes));
+    strlcpy(app->prompt_yes, "Löschen", sizeof(app->prompt_yes));
     sound_play(SOUND_NOTIFY);
-    app->confirm_job = job;
-    app->confirm_local = false;
-    app->job_directory = false;
+    app->confirm_local = local;
+    app->job_directory = directory;
     app->prompt = PROMPT_CONFIRM;
 }
 
@@ -733,68 +822,31 @@ static void action_connect(app_t *app)
     }
 }
 
-/* Lädt eine Datei aus diesem Ordner hoch - oder fragt erst, ob sie eine andere ersetzen darf. */
-static void upload(app_t *app, const char *folder, const char *name)
+/* Der Pfad des Gewählten mit '\n' dahinter, wie beim Ziehen; false: Da ist nichts. */
+static bool chosen_path(const app_t *app, const listed_t *f, char *out)
 {
-    char line[320];
-    strlcpy(app->job_folder, folder, sizeof(app->job_folder));
-    strlcpy(app->job_name, name, sizeof(app->job_name));
-    for (int i = 0; i < app->remote_count; i++) {
-        if (strcmp(app->remote[i].name, name) == 0) {
-            ksnprintf(line, sizeof(line), "%s gibt es auf dem Server schon.", name);
-            ask(app, JOB_UPLOAD, "Ersetzen", line,
-                "Die Datei dort wird überschrieben - das lässt sich nicht rückgängig machen.");
-            return;
-        }
-    }
-    start_job(app, JOB_UPLOAD, name, false);
+    char path[FS_PATH_MAX];
+    if (!f || !fs_join(app->folder, f->name, path))
+        return false;
+    ksnprintf(out, FS_PATH_MAX + 1, "%s\n", path);
+    return true;
 }
-
-/* Holt eine Datei vom Server in diesen eigenen Ordner; auch hier wird erst gefragt. */
-static void download(app_t *app, const char *folder, const char *name)
-{
-    char line[320], own[FS_PATH_MAX];
-    strlcpy(app->job_folder, folder, sizeof(app->job_folder));
-    strlcpy(app->job_name, name, sizeof(app->job_name));
-    const file_t *there = fs_join(folder, name, own) ? fs_find(own) : NULL;
-    if (there && there->folder) {
-        set_status(app, true, "Dort heißt schon ein Ordner %s", name);
-        return;
-    }
-    if (there) {
-        ksnprintf(line, sizeof(line), "%s gibt es in %s schon.", name,
-                  *folder ? folder : "\"Eigene Dateien\"");
-        ask(app, JOB_DOWNLOAD, "Ersetzen", line, "Die eigene Fassung wird überschrieben.");
-        return;
-    }
-    start_job(app, JOB_DOWNLOAD, name, false);
-}
-
-static const char no_folder_up[] =
-    "Ordner lassen sich nicht als Ganzes hochladen - nur einzelne Dateien";
-static const char no_folder_down[] =
-    "Ordner lassen sich nicht als Ganzes holen - nur einzelne Dateien";
 
 static void action_upload(app_t *app)
 {
-    const listed_t *f = selected_local(app);
-    if (!need_connection(app) || !f)
-        return;
-    if (f->folder)
-        set_status(app, true, "%s", no_folder_up);
-    else
-        upload(app, app->folder, f->name);
+    char path[FS_PATH_MAX + 1];
+    if (need_connection(app) && chosen_path(app, selected_local(app), path))
+        start_exchange(app, true, path, app->folder, app->cwd);
 }
 
 static void action_download(app_t *app)
 {
+    char name[FS_PATH_MAX + 1];
     const sftp_entry_t *e = remote_entry(app, app->remote_selected);
     if (!need_connection(app) || !e)
         return;
-    if (e->directory)
-        set_status(app, true, "%s", no_folder_down);
-    else
-        download(app, app->folder, e->name);
+    ksnprintf(name, sizeof(name), "%s\n", e->name);
+    start_exchange(app, false, name, app->folder, app->cwd);
 }
 
 static void action_open_remote(app_t *app)
@@ -838,8 +890,7 @@ static void action_delete_local(app_t *app)
     strlcpy(app->job_name, f->name, sizeof(app->job_name));
     ksnprintf(line, sizeof(line), f->folder ? "Eigenen Ordner %s mit allem darin löschen?"
                                             : "Eigene Datei %s löschen?", f->name);
-    ask(app, JOB_DELETE, "Löschen", line, "Aus dem Papierkorb lässt sich das zurückholen.");
-    app->confirm_local = true;
+    ask_delete(app, true, f->folder, line, "Aus dem Papierkorb lässt sich das zurückholen.");
 }
 
 static void action_delete_remote(app_t *app)
@@ -851,8 +902,7 @@ static void action_delete_remote(app_t *app)
     strlcpy(app->job_name, e->name, sizeof(app->job_name));
     ksnprintf(line, sizeof(line), "%s %s auf dem Server löschen?",
               e->directory ? "Ordner" : "Datei", e->name);
-    ask(app, JOB_DELETE, "Löschen", line, "Das lässt sich nicht rückgängig machen.");
-    app->job_directory = e->directory;
+    ask_delete(app, false, e->directory, line, "Das lässt sich nicht rückgängig machen.");
 }
 
 /* Der Benutzer hat die Rückfrage bejaht. */
@@ -871,52 +921,20 @@ static void confirmed(app_t *app)
     }
     char name[256];
     strlcpy(name, app->job_name, sizeof(name));
-    start_job(app, app->confirm_job, name, app->job_directory);
+    start_job(app, JOB_DELETE, name, app->job_directory);
 }
 
-/* --- Mehrere Dateien hochladen, eine nach der anderen --- */
-
-/* Schluss damit; why: was dazwischenkam, NULL: alle sind drüben. */
-static void end_queue(app_t *app, const char *why)
+/* Eine Antwort auf die Rückfrage, die gerade unten steht */
+static void answered(app_t *app, answer_t answer)
 {
-    char text[sizeof(app->status)];
-    strlcpy(text, why ? why : "", sizeof(text));
-    if (app->queue->count > 1 && why)
-        set_status(app, true, "%s - %d von %d hochgeladen", text, app->queue_done,
-                   app->queue->count);
-    else if (app->queue->count > 1)
-        set_status(app, false, "%d Dateien hochgeladen", app->queue_done);
-    drag_release(app->queue);
-    app->queue = NULL;
-}
-
-/* Ist der vorige Auftrag fertig, kommt die nächste Datei an die Reihe. */
-static void next_in_queue(app_t *app)
-{
-    char path[FS_PATH_MAX], folder[FS_PATH_MAX];
-    if (!app->queue || app->busy || app->incoming_ready || app->prompt != PROMPT_NONE)
-        return;
-    if (app->queue_next != app->queue->paths) {     /* wie ging die vorige aus? */
-        if (app->status_error) {
-            end_queue(app, app->status);
-            return;
-        }
-        app->queue_done++;
+    if (app->prompt == PROMPT_WAIT) {
+        if (app->answer == ANSWER_NONE)
+            app->answer = answer;       /* der Helfer macht weiter */
+    } else if (answer == ANSWER_YES) {
+        confirmed(app);
+    } else {
+        app->prompt = PROMPT_NONE;
     }
-    if (!fs_next_path(&app->queue_next, path)) {
-        end_queue(app, NULL);
-        return;
-    }
-    fs_parent(path, folder);
-    upload(app, folder, fs_base_name(path));
-}
-
-/* Nein zu einer Rückfrage: Damit sind auch die übrigen Dateien vom Tisch. */
-static void refused(app_t *app)
-{
-    app->prompt = PROMPT_NONE;
-    if (app->queue)
-        end_queue(app, "Abgebrochen");
 }
 
 /* --- Ziehen --- */
@@ -932,62 +950,51 @@ static void drag_move(app_t *app, int x, int y)
     const listed_t *f = local ? selected_local(app) : NULL;
     const sftp_entry_t *e = local ? NULL : remote_entry(app, app->remote_selected);
     app->press_pane = 0;
-    if (e && e->directory) {
-        set_status(app, true, "%s", no_folder_down);
-        return;
-    }
     if (e)
         ksnprintf(path, sizeof(path), "%s\n", e->name);
-    else if (f && fs_join(app->folder, f->name, path) && strlen(path) + 1 < sizeof(path))
-        memcpy(path + strlen(path), "\n", 2);
-    else
+    else if (!chosen_path(app, f, path))
         return;                         /* ".." lässt sich nicht ziehen */
     if (!window_start_drag(app->window, e ? DRAG_FOREIGN : DRAG_FILES, path,
-                           f ? f->type->icon : file_type(e->name)->icon))
+                           f ? f->type->icon
+                           : e->directory ? ICON_FOLDER : file_type(e->name)->icon))
         set_status(app, true, "Dafür reicht der Speicher nicht");
 }
 
 /* Etwas schwebt über dem Fenster (EV_DRAG) oder ist wieder weg. */
 static void drag_over(app_t *app, const event_t *ev)
 {
-    char folder[FS_PATH_MAX], text[1100];
-    rect_t where;
+    char text[1100];
+    target_t to;
     drag_release(app->over);
     app->over = ev->type == EV_DRAG ? window_drag(app->window) : NULL;
     if (!app->over)
         return;
     app->over_x = ev->x;
     app->over_y = ev->y;
-    drop_t to = drop_at(app, app->over, ev->x, ev->y, folder, &where);
-    ksnprintf(text, sizeof(text), "%s: %s", to == DROP_UPLOAD ? "Hochladen nach" : "Holen nach",
-              to == DROP_UPLOAD ? app->cwd
-              : to == DROP_DOWNLOAD && *folder ? fs_base_name(folder) : "Eigene Dateien");
-    window_answer_drag(app->window, to == DROP_NONE ? NULL : text);
+    drop_at(app, app->over, ev->x, ev->y, &to);
+    if (to.action == DROP_UPLOAD)
+        ksnprintf(text, sizeof(text), "Hochladen nach: %s", to.folder);
+    else if (to.action == DROP_DOWNLOAD)
+        ksnprintf(text, sizeof(text), "Holen nach: %s",
+                  *to.folder ? fs_base_name(to.folder) : "Eigene Dateien");
+    window_answer_drag(app->window, to.action == DROP_NONE ? NULL : text);
 }
 
 static void drop(app_t *app, const event_t *ev)
 {
-    char folder[FS_PATH_MAX];
-    rect_t where;
+    target_t to;
     drag_t *d = window_take_drop(app->window);
     drag_release(app->over);
     app->over = NULL;
     if (!d)
         return;
-    drop_t to = drop_at(app, d, ev->x, ev->y, folder, &where);
-    if (to == DROP_UPLOAD) {
-        app->queue = d;                 /* der Rest geschieht in next_in_queue() */
-        app->queue_next = d->paths;
-        app->queue_done = 0;
+    drop_at(app, d, ev->x, ev->y, &to);
+    if (to.action == DROP_UPLOAD) {
         app->focus = FOCUS_REMOTE;
-        set_status(app, false, "");
-        return;
+        start_exchange(app, true, d->paths, "", to.folder);
+    } else if (to.action == DROP_DOWNLOAD) {
+        drag_deliver(d, to.folder);     /* auch an sich selbst */
     }
-    if (to == DROP_DOWNLOAD)
-        drag_deliver(d, folder);        /* auch an sich selbst */
-    else if (d->kind == DRAG_FILES && !app->busy && !app->queue && app->prompt == PROMPT_NONE &&
-             rect_contains(pane_rect(app, FOCUS_REMOTE), ev->x, ev->y) && need_connection(app))
-        set_status(app, true, "%s", no_folder_up);
     drag_release(d);
 }
 
@@ -1008,10 +1015,10 @@ static void deliver(app_t *app)
         else
             set_status(app, true, "%s ließ sich nicht löschen: %s", fs_base_name(path),
                        fs_error_text(err));
-    } else if (app->busy || app->queue || app->prompt != PROMPT_NONE) {
+    } else if (app->busy || app->prompt != PROMPT_NONE) {
         set_status(app, true, "Erst muss der laufende Auftrag fertig sein");
     } else if (need_connection(app)) {
-        download(app, d->folder, path);
+        start_exchange(app, false, d->paths, d->folder, app->cwd);
     }
     drag_release(d);
 }
@@ -1040,15 +1047,11 @@ static void button_pressed(app_t *app, int button)
 
 static void key_pressed(app_t *app, int key, int mods)
 {
-    if (app->prompt == PROMPT_TRUST || app->prompt == PROMPT_CONFIRM) {
-        bool yes = key == 'j' || key == 'J';
-        bool no = key == 'n' || key == 'N' || key == 27;
-        if (app->prompt == PROMPT_TRUST && (yes || no))
-            app->trust_answer = yes ? 1 : 2;
-        else if (yes)
-            confirmed(app);
-        else if (no)
-            refused(app);
+    if (app->prompt == PROMPT_WAIT || app->prompt == PROMPT_CONFIRM) {
+        if (key == 'j' || key == 'J')
+            answered(app, ANSWER_YES);
+        else if (key == 'n' || key == 'N' || key == 27)
+            answered(app, ANSWER_NO);
         return;
     }
     if (app->prompt == PROMPT_NAME) {
@@ -1070,7 +1073,9 @@ static void key_pressed(app_t *app, int key, int mods)
         }
         return;
     }
-    if (app->busy || app->queue)
+    if (key == 27 && can_cancel(app))
+        app->cancel = true;
+    if (app->busy)
         return;
 
     if (key == '\t') {
@@ -1134,18 +1139,18 @@ static void key_pressed(app_t *app, int key, int mods)
 
 static void mouse_pressed(app_t *app, int x, int y)
 {
-    if (app->prompt == PROMPT_TRUST || app->prompt == PROMPT_CONFIRM) {
-        bool yes = rect_contains(yes_rect(app), x, y);
-        bool no = rect_contains(no_rect(app), x, y);
-        if (app->prompt == PROMPT_TRUST && (yes || no))
-            app->trust_answer = yes ? 1 : 2;
-        else if (yes)
-            confirmed(app);
-        else if (no)
-            refused(app);
+    if (app->prompt == PROMPT_WAIT || app->prompt == PROMPT_CONFIRM) {
+        if (rect_contains(yes_rect(app), x, y))
+            answered(app, ANSWER_YES);
+        else if (rect_contains(no_rect(app), x, y))
+            answered(app, ANSWER_NO);
+        else if (may_skip(app) && rect_contains(skip_rect(app), x, y))
+            answered(app, ANSWER_SKIP);
         return;
     }
-    if (app->busy || app->queue || app->prompt != PROMPT_NONE)
+    if (can_cancel(app) && rect_contains(no_rect(app), x, y))
+        app->cancel = true;
+    if (app->busy || app->prompt != PROMPT_NONE)
         return;
 
     if (rect_contains(connect_rect(), x, y)) {
@@ -1254,11 +1259,10 @@ void transfer_app(void *arg)
     for (;;) {
         take_incoming(app);
         refresh_local(app);
-        next_in_queue(app);
         draw(app);
 
         event_t ev;
-        if (!window_get_event(app->window, &ev, app->busy || app->queue ? 200 : 1000))
+        if (!window_get_event(app->window, &ev, app->busy ? 200 : 1000))
             continue;                   /* regelmäßig neu zeichnen: Fortschritt, neue Dateien */
         if (ev.type == EV_CLOSE)
             break;
@@ -1285,7 +1289,6 @@ void transfer_app(void *arg)
     /* Fenster sofort schließen; auf einen noch laufenden Helfer aber warten. */
     app->closing = true;
     drag_release(app->over);
-    drag_release(app->queue);
     window_destroy(app->window);
     while (app->busy)
         task_sleep(100);

@@ -15,7 +15,7 @@
 #include "memory.h"
 #include "net.h"
 #include "settings.h"
-#include "sftp.h"
+#include "sftp_tree.h"
 #include "sound.h"
 #include "storage.h"
 #include "string.h"
@@ -985,16 +985,80 @@ static bool read_secret(char *out, size_t size)
     return true;
 }
 
-static void sftp_progress(void *ctx, uint64_t done, uint64_t total)
+/* Zeigt, was sich beim Übertragen tut: Prozente, bei mehreren Dateien auch die Namen. */
+typedef struct {
+    const tree_item_t *item;            /* hierzu steht schon etwas da */
+    bool open;                          /* ... und die Zeile ist noch nicht zu Ende */
+    int percent;
+    uint64_t before, asked;             /* fertige Bytes davor; wann nach Strg+C gesehen wurde */
+} sftp_view_t;
+
+static bool sftp_watch(void *ctx, const tree_t *t)
 {
-    int *shown = ctx;
-    if (total < 512 * 1024)
-        return;                         /* kleine Dateien sind sofort fertig */
-    int percent = (int)(done * 100 / total);
-    while (*shown + 25 <= percent) {
-        *shown += 25;
-        kprintf(" %d%%", *shown);
+    sftp_view_t *view = ctx;
+    const tree_item_t *item = t->now;
+    if (item && item != view->item) {
+        if (view->open)
+            kprintf("\n");
+        view->item = item;
+        view->percent = 0;
+        view->before = t->bytes_done;
+        view->open = t->files > 1 && !item->folder;
+        if (view->open)
+            kprintf("  %s", t->upload ? item->there : item->here);
     }
+    if (item && item->size >= 512 * 1024) {     /* kleine Dateien sind sofort fertig */
+        const int percent = (int)((t->bytes_done - view->before) * 100 / item->size);
+        for (; view->percent + 25 <= percent; view->open = true) {
+            view->percent += 25;
+            kprintf(" %d%%", view->percent);
+        }
+    }
+    const uint64_t now = time_ms();
+    if (now - view->asked < 100)
+        return true;
+    view->asked = now;
+    return !console_interrupted();
+}
+
+/*
+ * Holt etwas vom Server oder legt es dort ab: eine Datei oder einen Ordner mit
+ * allem darin. Eine einzelne Datei wird ohne Rückfrage ersetzt - sie wurde ja
+ * genannt; bei einem Ordner ist nicht zu sehen, was es schon gibt.
+ */
+static void sftp_exchange(sftp_t *s, bool upload, const char *names, const char *here,
+                          const char *there, const char *as)
+{
+    tree_t t;
+    sftp_view_t view = { 0 };
+    char text[1000];
+    bool replace = true;
+    if (!tree_plan(&t, s, upload, names, here, there, as, sftp_watch, &view, text, sizeof(text))) {
+        kprintf("Fehler: %s\n", text);
+        tree_free(&t);
+        return;
+    }
+    if (t.existing > 0 && t.count > 1) {
+        tree_conflicts(&t, text, sizeof(text));
+        kprintf("%s\nErsetzen (j), überspringen (n) oder abbrechen (a)? ", text);
+        const int key = console_getchar();
+        replace = key == 'j' || key == 'J';
+        const bool skip = key == 'n' || key == 'N';
+        kprintf("%s\n", replace ? "ersetzen" : skip ? "überspringen" : "abbrechen");
+        if (!replace && !skip) {
+            tree_free(&t);
+            return;
+        }
+    }
+    tree_run(&t, s, replace, sftp_watch, &view);
+    const bool good = tree_result(&t, text, sizeof(text));
+    if (view.open)
+        kprintf("\n");
+    if (!good)
+        console_set_color(COLOR_YELLOW);
+    kprintf("%s\n", text);
+    console_set_color(COLOR_DEFAULT);
+    tree_free(&t);
 }
 
 /* Letzter Teil eines Pfads: "/var/www/index.html" -> "index.html" */
@@ -1010,7 +1074,7 @@ static const char *base_name(const char *path)
 
 static void sftp_command(shell_t *sh, sftp_t *s, char *cwd, size_t cwd_size, char *line)
 {
-    char path[1024], other[1024], own[FS_PATH_MAX];
+    char path[1024], other[1024], own[FS_PATH_MAX + 1];
     char *rest = line;
     char *command = next_token(&rest);
 
@@ -1046,51 +1110,32 @@ static void sftp_command(shell_t *sh, sftp_t *s, char *cwd, size_t cwd_size, cha
         strlcpy(cwd, other, cwd_size);
     } else if (strcmp(command, "get") == 0) {
         char *remote = next_token(&rest);
-        const char *local = *rest ? last_token(&rest) : base_name(remote);
-        char *data;
-        size_t size;
-        int shown = 0;
+        const char *name = *rest ? last_token(&rest) : NULL;
         if (!*remote) {
-            kprintf("Aufruf: get <datei auf dem server> [name hier]\n");
+            kprintf("Aufruf: get <datei oder ordner auf dem server> [name hier]\n");
             return;
         }
+        /* Der Ordner, in dem es liegt, und wie es darin heißt */
         sftp_join(cwd, remote, path, sizeof(path));
-        if (!sftp_download(s, path, FS_FILE_MAX, &data, &size, sftp_progress, &shown)) {
-            kprintf("Fehler: %s\n", sftp_error(s));
-            return;
-        }
-        int err = fs_resolve(sh->folder, local, own) ? fs_write(own, data, size, false)
-                                                     : FS_ERR_LONG;
-        kfree(data);
-        if (err != FS_OK) {
-            kprintf("%sNicht gespeichert: %s. Gib einen eigenen Namen an: "
-                    "get %s <name>\n", shown ? "\n" : "", fs_error_text(err), remote);
-            return;
-        }
-        kprintf("%s%zu Bytes geholt: %s\n", shown ? "\n" : "", size, own);
-        warn_if_unsaved(own);
+        size_t len = strlen(path);
+        while (len > 1 && path[len - 1] == '/')
+            path[--len] = '\0';
+        sftp_join(path, "..", other, sizeof(other));
+        ksnprintf(own, sizeof(own), "%s\n", base_name(path));
+        sftp_exchange(s, false, own, sh->folder, other, name);
     } else if (strcmp(command, "put") == 0) {
         char *local = next_token(&rest);
-        const char *remote = *rest ? last_token(&rest) : base_name(local);
-        char *data;
-        size_t size;
-        int shown = 0;
+        const char *name = *rest ? last_token(&rest) : NULL;
         if (!*local) {
-            kprintf("Aufruf: put <datei hier> [name auf dem server]\n");
+            kprintf("Aufruf: put <datei oder ordner hier> [name auf dem server]\n");
             return;
         }
-        int err = fs_resolve(sh->folder, local, own) ? fs_read(own, &data, &size) : FS_ERR_LONG;
-        if (err != FS_OK) {
-            kprintf("%s: %s\n", local, fs_error_text(err));
+        if (!fs_resolve(sh->folder, local, path)) {
+            kprintf("%s: %s\n", local, fs_error_text(FS_ERR_LONG));
             return;
         }
-        sftp_join(cwd, remote, path, sizeof(path));
-        bool ok = sftp_upload(s, path, data, size, sftp_progress, &shown);
-        kfree(data);
-        if (ok)
-            kprintf("%s%zu Bytes übertragen: %s\n", shown ? "\n" : "", size, path);
-        else
-            kprintf("%sFehler: %s\n", shown ? "\n" : "", sftp_error(s));
+        ksnprintf(own, sizeof(own), "%s\n", path);
+        sftp_exchange(s, true, own, "", cwd, name);
     } else if (strcmp(command, "rm") == 0 || strcmp(command, "mkdir") == 0 ||
                strcmp(command, "rmdir") == 0) {
         if (!*rest) {
@@ -1121,13 +1166,14 @@ static void sftp_command(shell_t *sh, sftp_t *s, char *cwd, size_t cwd_size, cha
         kprintf("Befehle auf dem Server:\n"
                 "  ls [ordner]            auflisten\n"
                 "  cd <ordner>, pwd       Ordner wechseln, anzeigen\n"
-                "  get <datei> [name]     Datei holen (landet bei den eigenen Dateien)\n"
-                "  put <datei> [name]     eigene Datei auf den Server legen\n"
+                "  get <name> [neu]       Datei oder ganzen Ordner holen\n"
+                "  put <name> [neu]       eigene Datei oder Ordner auf den Server legen\n"
                 "  rm <datei>             Datei löschen\n"
                 "  mkdir / rmdir <ordner> Ordner anlegen / leeren Ordner löschen\n"
                 "  mv <alt> <neu>         umbenennen\n"
                 "  lls, lcd <ordner>      eigene Dateien auflisten, eigenen Ordner wechseln\n"
-                "  ende                   Verbindung trennen\n");
+                "  ende                   Verbindung trennen\n"
+                "Strg+C bricht eine Übertragung ab.\n");
     }
 }
 

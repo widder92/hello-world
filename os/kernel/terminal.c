@@ -29,6 +29,7 @@
 #define C_CURSOR     RGB(170, 176, 188)
 #define C_MARKED     RGB(58, 84, 134)
 #define PASTE_MAX    1000
+#define TYPED_MAX    32
 
 static const color_t palette[COLOR_COUNT] = {
     [COLOR_DEFAULT] = RGB(204, 208, 216),
@@ -62,6 +63,8 @@ typedef struct {
 
     char paste[PASTE_MAX];              /* Eingefügtes, das noch gelesen werden muss */
     const char *paste_at;
+    int typed[TYPED_MAX];               /* getippt, während ein Befehl lief */
+    int typed_count;
 } terminal_t;
 
 static cell_t *cell(terminal_t *t, int col, int row)
@@ -387,45 +390,76 @@ static void copy_marked(terminal_t *t)
     irq_restore(flags);
 }
 
+/* Bearbeitet ein Ereignis; liefert die Taste, wenn sie für den laufenden Befehl ist, sonst 0. */
+static int handle_event(terminal_t *t, event_t *ev)
+{
+    const bool marked = t->mark_from != t->mark_to;
+    if (ev->type == EV_CLOSE) {
+        t->closed = true;
+    } else if (ev->type == EV_RESIZE) {
+        resize(t, ev->x, ev->y);
+    } else if (ev->type == EV_DRAG || ev->type == EV_DROP) {
+        drag_files(t, ev->type);
+    } else if (ev->type == EV_CONTEXT) {
+        const menu_item_t items[] = {
+            { "Kopieren", "Strg+C", CMD_COPY, !marked },
+            { "Einfügen", "Strg+V", CMD_PASTE, !clipboard_has_text() },
+        };
+        window_show_menu(t->window, ev->x, ev->y, items, 2);
+    } else if (ev->type == EV_MENU) {
+        if (ev->key == CMD_COPY)
+            copy_marked(t);
+        else
+            paste(t);
+    } else if (ev->type == EV_KEY && !(ev->mods & MOD_ALT)) {
+        const bool ctrl = ev->mods & MOD_CTRL;
+        if (ctrl && (ev->key == 22 || ev->key == 'V'))
+            paste(t);
+        else if (ctrl && (ev->key == 'C' || (ev->key == 3 && marked)))
+            copy_marked(t);             /* ist nichts markiert, bricht Strg+C die Eingabe ab */
+        else
+            return ev->key;
+    } else {
+        handle_mouse(t, ev);
+    }
+    return 0;
+}
+
 static int term_getchar(console_t *self)
 {
     terminal_t *t = (terminal_t *)self;
     while (!t->closed) {
         event_t ev;
+        if (t->typed_count > 0) {
+            const int key = t->typed[0];
+            t->typed_count--;
+            memmove(t->typed, t->typed + 1, (size_t)t->typed_count * sizeof(t->typed[0]));
+            return key;
+        }
         if (t->paste_at && *t->paste_at)
             return (int)utf8_next(&t->paste_at);
         window_get_event(t->window, &ev, 0);
-        const bool marked = t->mark_from != t->mark_to;
-        if (ev.type == EV_CLOSE) {
-            t->closed = true;
-        } else if (ev.type == EV_RESIZE) {
-            resize(t, ev.x, ev.y);
-        } else if (ev.type == EV_DRAG || ev.type == EV_DROP) {
-            drag_files(t, ev.type);
-        } else if (ev.type == EV_CONTEXT) {
-            const menu_item_t items[] = {
-                { "Kopieren", "Strg+C", CMD_COPY, !marked },
-                { "Einfügen", "Strg+V", CMD_PASTE, !clipboard_has_text() },
-            };
-            window_show_menu(t->window, ev.x, ev.y, items, 2);
-        } else if (ev.type == EV_MENU) {
-            if (ev.key == CMD_COPY)
-                copy_marked(t);
-            else
-                paste(t);
-        } else if (ev.type == EV_KEY && !(ev.mods & MOD_ALT)) {
-            const bool ctrl = ev.mods & MOD_CTRL;
-            if (ctrl && (ev.key == 22 || ev.key == 'V'))
-                paste(t);
-            else if (ctrl && (ev.key == 'C' || (ev.key == 3 && marked)))
-                copy_marked(t);         /* ist nichts markiert, bricht Strg+C die Eingabe ab */
-            else
-                return ev.key;
-        } else {
-            handle_mouse(t, &ev);
-        }
+        const int key = handle_event(t, &ev);
+        if (key)
+            return key;
     }
     return -1;
+}
+
+static bool term_interrupted(console_t *self)
+{
+    terminal_t *t = (terminal_t *)self;
+    event_t ev;
+    while (!t->closed && window_get_event(t->window, &ev, 1)) {
+        const int key = handle_event(t, &ev);
+        if (key == 3) {
+            t->typed_count = 0;
+            return true;
+        }
+        if (key && t->typed_count < TYPED_MAX)
+            t->typed[t->typed_count++] = key;
+    }
+    return t->closed;
 }
 
 /* Wird aufgerufen, wenn kein Task mehr auf dieses Terminal schreibt. */
@@ -467,6 +501,7 @@ void terminal_app(void *arg)
     t->console.set_color = term_set_color;
     t->console.clear = term_clear;
     t->console.getchar = term_getchar;
+    t->console.interrupted = term_interrupted;
     t->console.release = term_release;
     term_clear(&t->console);
 

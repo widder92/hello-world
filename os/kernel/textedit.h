@@ -11,12 +11,14 @@
 
 #include "gfx.h"
 #include "gui.h"
+#include "highlight.h"
 
 #define TEXTEDIT_LINE_H (FONT_H + 1)
 #define TEXTEDIT_GUTTER RGB(236, 236, 232) /* hinter den Zeilennummern */
 #define TEXTEDIT_MAX    (4u * 1024 * 1024)
 
 struct edit_step;
+struct edit_colours;
 
 typedef struct {
     char *text;
@@ -39,12 +41,20 @@ typedef struct {
     /* Ziehen mit der Maus: markiert wird in ganzen Zeichen, Wörtern oder Zeilen */
     int unit;
     size_t unit_from, unit_to;          /* womit das Ziehen begann */
+
+    struct edit_colours *colours;       /* farbige Hervorhebung; NULL: alles in einer Farbe */
 } textedit_t;
 
 void textedit_init(textedit_t *t, int columns, int rows);
 void textedit_free(textedit_t *t);
 /* Neue Größe des sichtbaren Ausschnitts; die Schreibmarke bleibt im Blick. */
 void textedit_resize(textedit_t *t, int columns, int rows);
+
+/*
+ * Färbt den Text nach den Regeln dieser Sprache, bei LANG_NONE gar nicht. Reicht
+ * der Speicher dafür nicht, bleibt er einfarbig.
+ */
+void textedit_highlight(textedit_t *t, language_t language);
 
 /* Übernimmt einen Puffer (kmalloc, capacity Bytes) als neuen Inhalt; der Verlauf beginnt neu. */
 void textedit_adopt(textedit_t *t, char *text, size_t len, size_t capacity);
