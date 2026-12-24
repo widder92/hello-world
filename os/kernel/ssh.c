@@ -9,7 +9,9 @@
  *      niemand an der Aushandlung gedreht hat.
  *   3. Aus K und H werden die Schlüssel für beide Richtungen abgeleitet; ab
  *      NEWKEYS ist jedes Paket verschlüsselt und gegen Veränderung geschützt.
- *   4. Anmeldung mit Benutzername und Passwort.
+ *   4. Anmeldung mit Benutzername und Passwort - oder mit einem Schlüssel:
+ *      Dann unterschreibt HelloOS H und den Benutzernamen, und der Server
+ *      prüft das mit dem öffentlichen Teil, den er schon kennt.
  *   5. Ein Kanal wird geöffnet und darin ein Dienst gestartet (SFTP).
  */
 #include "ssh.h"
@@ -18,6 +20,7 @@
 #include "memory.h"
 #include "net.h"
 #include "shell.h"
+#include "sshwire.h"
 #include "storage.h"
 #include "string.h"
 
@@ -111,88 +114,7 @@ const char *ssh_error(const ssh_t *ssh)
     return ssh->error[0] ? ssh->error : "unbekannter Fehler";
 }
 
-/* --- Nachrichten zusammenbauen und zerlegen ------------------------------------------------ */
-
-typedef struct {
-    uint8_t *data;
-    size_t len, cap;
-} out_t;
-
-static void put_bytes(out_t *o, const void *data, size_t len)
-{
-    if (o->len + len > o->cap) {
-        o->len = o->cap + 1;            /* markiert den Überlauf */
-        return;
-    }
-    memcpy(o->data + o->len, data, len);
-    o->len += len;
-}
-
-static void put_u8(out_t *o, uint8_t v)
-{
-    put_bytes(o, &v, 1);
-}
-
-static void put_u32(out_t *o, uint32_t v)
-{
-    uint8_t b[4];
-    put_be32(b, v);
-    put_bytes(o, b, 4);
-}
-
-static void put_string(out_t *o, const void *data, size_t len)
-{
-    put_u32(o, (uint32_t)len);
-    put_bytes(o, data, len);
-}
-
-static void put_text(out_t *o, const char *text)
-{
-    put_string(o, text, strlen(text));
-}
-
-typedef struct {
-    const uint8_t *p, *end;
-    bool bad;
-} in_t;
-
-static uint8_t get_u8(in_t *i)
-{
-    if (i->p >= i->end) {
-        i->bad = true;
-        return 0;
-    }
-    return *i->p++;
-}
-
-static uint32_t get_u32(in_t *i)
-{
-    if (i->end - i->p < 4) {
-        i->bad = true;
-        i->p = i->end;
-        return 0;
-    }
-    uint32_t v = get_be32(i->p);
-    i->p += 4;
-    return v;
-}
-
-static void get_string(in_t *i, const uint8_t **data, size_t *len)
-{
-    uint32_t n = get_u32(i);
-    if ((size_t)(i->end - i->p) < n) {
-        i->bad = true;
-        n = 0;
-    }
-    *data = i->p;
-    *len = n;
-    i->p += n;
-}
-
-static bool string_is(const uint8_t *data, size_t len, const char *text)
-{
-    return strlen(text) == len && memcmp(data, text, len) == 0;
-}
+/* --- Texte des Servers --------------------------------------------------------------------- */
 
 /* Kopiert einen (nicht nullterminierten) Text des Servers gefahrlos zur Anzeige. */
 static void copy_text(char *out, size_t size, const uint8_t *data, size_t len)
@@ -512,23 +434,10 @@ static void known_store(const char *server, const char *type, const char *finger
 /* "SHA256:..." wie bei OpenSSH: Base64 ohne Füllzeichen. */
 static void fingerprint_text(const uint8_t hash[32], char *out, size_t size)
 {
-    static const char alphabet[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     char text[48];
-    size_t n = 0;
-    for (int i = 0; i < 32; i += 3) {
-        uint32_t v = (uint32_t)hash[i] << 16;
-        if (i + 1 < 32)
-            v |= (uint32_t)hash[i + 1] << 8;
-        if (i + 2 < 32)
-            v |= hash[i + 2];
-        text[n++] = alphabet[(v >> 18) & 63];
-        text[n++] = alphabet[(v >> 12) & 63];
-        if (i + 1 < 32)
-            text[n++] = alphabet[(v >> 6) & 63];
-        if (i + 2 < 32)
-            text[n++] = alphabet[v & 63];
-    }
+    size_t n = base64_encode(hash, 32, text);
+    while (n > 0 && text[n - 1] == '=')
+        n--;
     text[n] = '\0';
     ksnprintf(out, size, "SHA256:%s", text);
 }
@@ -1064,7 +973,66 @@ static bool pump(ssh_t *ssh)
 
 /* --- Anmeldung ---------------------------------------------------------------------------------- */
 
-static bool authenticate(ssh_t *ssh, const char *user, const char *password)
+/* Unterschreibt, was es nur in dieser Sitzung gibt; der Schlüssel selbst bleibt hier. */
+static bool send_signed_request(ssh_t *ssh, const char *user, const ssh_key_t *key)
+{
+    uint8_t blob[SSHKEY_BLOB_MAX], covered[1600];
+    out_t m = begin(ssh, MSG_USERAUTH_REQUEST);
+    put_text(&m, user);
+    put_text(&m, "ssh-connection");
+    put_text(&m, "publickey");
+    put_u8(&m, 1);
+    put_text(&m, sshkey_algorithm(key));
+    size_t n = sshkey_public(key, blob);
+    put_string(&m, blob, n);
+
+    out_t c = { covered, 0, sizeof(covered) };
+    put_string(&c, ssh->session_id, sizeof(ssh->session_id));
+    put_bytes(&c, m.data, m.len);
+    if (c.len > c.cap)
+        return fail(ssh, "Der Benutzername ist zu lang");
+    n = sshkey_sign(key, covered, c.len, blob);
+    if (n == 0)
+        return fail(ssh, "Die Schlüsseldatei ist beschädigt");
+    put_string(&m, blob, n);
+    return send_message(ssh, &m);
+}
+
+static bool authenticate_with_key(ssh_t *ssh, const char *user, const ssh_key_t *key)
+{
+    const uint8_t *payload, *text;
+    size_t len, text_len;
+    if (!send_signed_request(ssh, user, key))
+        return false;
+    for (;;) {
+        if (!read_packet(ssh, &payload, &len))
+            return false;
+        in_t i = { payload + 1, payload + len, false };
+        switch (payload[0]) {
+        case MSG_USERAUTH_SUCCESS:
+            return true;
+        case MSG_DISCONNECT:
+            return disconnected(ssh, payload, len);
+        case MSG_USERAUTH_BANNER:
+        case MSG_IGNORE:
+        case MSG_DEBUG:
+            continue;
+        case MSG_USERAUTH_FAILURE:
+            get_string(&i, &text, &text_len);
+            if (get_u8(&i) && !i.bad)   /* angenommen, aber es genügt ihm nicht */
+                return fail(ssh, "Der Server verlangt zusätzlich zum Schlüssel noch etwas - "
+                                 "das geht hier nicht");
+            if (!i.bad && !list_has(text, text_len, "publickey"))
+                return fail(ssh, "Der Server erlaubt keine Anmeldung mit Schlüsseldatei");
+            return fail(ssh, "Der Server kennt diesen Schlüssel nicht - oder den Benutzer %s nicht",
+                        user);
+        default:
+            return fail(ssh, "Unerwartete Antwort bei der Anmeldung (Nachricht %u)", payload[0]);
+        }
+    }
+}
+
+static bool authenticate(ssh_t *ssh, const char *user, const char *password, const ssh_key_t *key)
 {
     const uint8_t *payload;
     size_t len;
@@ -1075,6 +1043,8 @@ static bool authenticate(ssh_t *ssh, const char *user, const char *password)
     if (!send_message(ssh, &m) ||
         !expect(ssh, MSG_SERVICE_ACCEPT, true, &payload, &len))
         return false;
+    if (key)
+        return authenticate_with_key(ssh, user, key);
 
     m = begin(ssh, MSG_USERAUTH_REQUEST);
     put_text(&m, user);
@@ -1215,7 +1185,7 @@ ssh_t *ssh_connect(const ssh_options_t *options, char *error, size_t error_size)
         fail(ssh, "Die Verbindung zum Server ist abgebrochen");
     else
         ok = read_version(ssh) && key_exchange(ssh, NULL, 0) &&
-             authenticate(ssh, options->user, options->password);
+             authenticate(ssh, options->user, options->password, options->key);
 
     if (!ok) {
         strlcpy(error, ssh_error(ssh), error_size);

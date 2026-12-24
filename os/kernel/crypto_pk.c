@@ -8,8 +8,8 @@
  * dabei Multiplikationen und Verschiebungen. Zahlen liegen dafür in einer
  * umgerechneten "Montgomery-Form" vor.
  *
- * Signaturen werden nur geprüft. Der Schlüsselaustausch am Ende (ECDH) rechnet
- * dagegen mit einem geheimen Wert - ohne Schutz vor Laufzeitmessungen.
+ * Mit geheimen Werten rechnen der Schlüsselaustausch (ECDH) und das
+ * Unterschreiben für die SSH-Anmeldung - ohne Schutz vor Laufzeitmessungen.
  */
 #include "crypto.h"
 #include "string.h"
@@ -239,8 +239,8 @@ static bool rsa_public(const public_key_t *key, const uint8_t *signature,
     return true;
 }
 
-bool rsa_pkcs1_verify(const public_key_t *key, hash_alg_t alg,
-                      const uint8_t *hash, const uint8_t *signature, size_t len)
+/* Aufbau vor dem Unterschreiben: 00 01 FF ... FF 00 Vorspann Hash */
+static bool pkcs1_layout(uint8_t *em, size_t em_len, hash_alg_t alg, const uint8_t *hash)
 {
     /* Feste Vorspänne, die das Hashverfahren benennen (ASN.1 "DigestInfo") */
     static const uint8_t prefix[3][19] = {
@@ -251,23 +251,46 @@ bool rsa_pkcs1_verify(const public_key_t *key, hash_alg_t alg,
         { 0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65,
           0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40 },
     };
-    uint8_t em[RSA_MAX_BYTES], expected[RSA_MAX_BYTES];
-    size_t em_len, bits, h = hash_size(alg);
-
-    if (!rsa_public(key, signature, len, em, &em_len, &bits))
-        return false;
+    const size_t h = hash_size(alg);
     if (em_len < 3 + 8 + 19 + h)
         return false;
+    const size_t pad = em_len - 3 - 19 - h;
+    em[0] = 0x00;
+    em[1] = 0x01;
+    memset(em + 2, 0xFF, pad);
+    em[2 + pad] = 0x00;
+    memcpy(em + 3 + pad, prefix[alg], 19);
+    memcpy(em + 3 + pad + 19, hash, h);
+    return true;
+}
 
-    /* Erwarteter Aufbau: 00 01 FF ... FF 00 Vorspann Hash */
-    size_t pad = em_len - 3 - 19 - h;
-    expected[0] = 0x00;
-    expected[1] = 0x01;
-    memset(expected + 2, 0xFF, pad);
-    expected[2 + pad] = 0x00;
-    memcpy(expected + 3 + pad, prefix[alg], 19);
-    memcpy(expected + 3 + pad + 19, hash, h);
-    return memcmp(em, expected, em_len) == 0;
+bool rsa_pkcs1_verify(const public_key_t *key, hash_alg_t alg,
+                      const uint8_t *hash, const uint8_t *signature, size_t len)
+{
+    uint8_t em[RSA_MAX_BYTES], expected[RSA_MAX_BYTES];
+    size_t em_len, bits;
+    return rsa_public(key, signature, len, em, &em_len, &bits) &&
+           pkcs1_layout(expected, em_len, alg, hash) && memcmp(em, expected, em_len) == 0;
+}
+
+bool rsa_pkcs1_sign(const public_key_t *key, const uint8_t *secret, size_t secret_len,
+                    hash_alg_t alg, const uint8_t *hash, uint8_t *signature, size_t len)
+{
+    mont_t ctx;
+    bn_t m, d;
+    uint8_t em[RSA_MAX_BYTES];
+    if (key->type != KEY_RSA || len > sizeof(em) || !pkcs1_layout(em, len, alg, hash) ||
+        !mont_init(&ctx, key->modulus, key->modulus_len) || !bn_from_bytes(&m, em, len) ||
+        !bn_from_bytes(&d, secret, secret_len) || bn_cmp(&m, &ctx.m, LIMBS) >= 0 ||
+        bn_cmp(&d, &ctx.m, LIMBS) >= 0)
+        return false;
+    to_mont(&ctx, &m, &m);
+    mont_exp(&ctx, &m, &m, &d);
+    from_mont(&ctx, &m, &m);
+    bn_to_bytes(&m, signature, len);
+    memset(&d, 0, sizeof(d));
+    /* Die Gegenprobe deckt eine beschädigte Schlüsseldatei auf. */
+    return rsa_pkcs1_verify(key, alg, hash, signature, len);
 }
 
 bool rsa_pss_verify(const public_key_t *key, hash_alg_t alg, const uint8_t *hash,
@@ -503,6 +526,27 @@ static void point_multiply(const mont_t *f, point_t *r, const point_t *p,
     *r = result;
 }
 
+static const curve_t *curve_of(key_type_t type)
+{
+    return type == KEY_EC_P256 ? &curve_p256 : type == KEY_EC_P384 ? &curve_p384 : NULL;
+}
+
+/* Liegt der Punkt (mit Z = 1) auf der Kurve y^2 = x^3 - 3x + b? */
+static bool on_curve(const curve_t *curve, const mont_t *field, const point_t *p)
+{
+    bn_t b, lhs, rhs, three;
+    bn_from_bytes(&b, curve->b, (size_t)curve->size);
+    to_mont(field, &b, &b);
+    mont_mul(field, &lhs, &p->y, &p->y);
+    mont_mul(field, &rhs, &p->x, &p->x);
+    mont_mul(field, &rhs, &rhs, &p->x);
+    mod_add(field, &three, &p->x, &p->x);
+    mod_add(field, &three, &three, &p->x);
+    mod_sub(field, &rhs, &rhs, &three);
+    mod_add(field, &rhs, &rhs, &b);
+    return bn_cmp(&lhs, &rhs, field->n) == 0;
+}
+
 /* Liest eine DER-kodierte Zahl ("INTEGER") und rückt *p weiter. */
 static bool der_integer(const uint8_t **p, const uint8_t *end, bn_t *out)
 {
@@ -519,8 +563,7 @@ static bool der_integer(const uint8_t **p, const uint8_t *end, bn_t *out)
 bool ecdsa_verify(const public_key_t *key, const uint8_t *hash, size_t hash_len,
                   const uint8_t *signature, size_t len)
 {
-    const curve_t *curve = key->type == KEY_EC_P256 ? &curve_p256
-                         : key->type == KEY_EC_P384 ? &curve_p384 : NULL;
+    const curve_t *curve = curve_of(key->type);
     if (!curve)
         return false;
     size_t size = (size_t)curve->size;
@@ -549,7 +592,7 @@ bool ecdsa_verify(const public_key_t *key, const uint8_t *hash, size_t hash_len,
 
     /* Der öffentliche Punkt muss wirklich auf der Kurve liegen. */
     point_t q, g;
-    bn_t b, t, lhs, rhs, three;
+    bn_t t;
     if (!bn_from_bytes(&q.x, key->point, size) ||
         !bn_from_bytes(&q.y, key->point + size, size) ||
         bn_cmp(&q.x, &field.m, LIMBS) >= 0 || bn_cmp(&q.y, &field.m, LIMBS) >= 0)
@@ -557,16 +600,7 @@ bool ecdsa_verify(const public_key_t *key, const uint8_t *hash, size_t hash_len,
     to_mont(&field, &q.x, &q.x);
     to_mont(&field, &q.y, &q.y);
     q.z = field.one;
-    bn_from_bytes(&b, curve->b, size);
-    to_mont(&field, &b, &b);
-    mont_mul(&field, &lhs, &q.y, &q.y);
-    mont_mul(&field, &rhs, &q.x, &q.x);
-    mont_mul(&field, &rhs, &rhs, &q.x);
-    mod_add(&field, &three, &q.x, &q.x);
-    mod_add(&field, &three, &three, &q.x);
-    mod_sub(&field, &rhs, &rhs, &three);
-    mod_add(&field, &rhs, &rhs, &b);
-    if (bn_cmp(&lhs, &rhs, field.n) != 0)
+    if (!on_curve(curve, &field, &q))
         return false;
 
     bn_from_bytes(&g.x, curve->gx, size);
@@ -616,47 +650,36 @@ bool ecdsa_verify(const public_key_t *key, const uint8_t *hash, size_t hash_len,
     return bn_cmp(&x, &r, LIMBS) == 0;
 }
 
-/* --- Schlüsselaustausch über P-256 ------------------------------------------------------------ */
+/* --- Rechnen mit einem geheimen Faktor --------------------------------------------------------- */
 
-/* Rechnet secret * P aus und liefert den Punkt in gewöhnlichen Koordinaten. */
-static bool p256_multiply(const uint8_t secret[32], const uint8_t *peer,
-                          uint8_t out_x[32], uint8_t out_y[32])
+/*
+ * secret * P (peer NULL: P ist der Basispunkt), in gewöhnlichen Koordinaten.
+ * false: Der Faktor ist 0 oder zu groß, oder der Punkt liegt nicht auf der Kurve.
+ */
+static bool multiply_secret(const curve_t *curve, const bn_t *secret, const uint8_t *peer,
+                            uint8_t *out_x, uint8_t *out_y)
 {
-    const curve_t *curve = &curve_p256;
+    const size_t size = (size_t)curve->size;
     mont_t field, order;
-    bn_t scalar, two;
+    bn_t two;
     point_t p, result;
 
-    if (!mont_init(&field, curve->p, 32) || !mont_init(&order, curve->n, 32) ||
-        !bn_from_bytes(&scalar, secret, 32))
-        return false;
-    if (bn_is_zero(&scalar, LIMBS) || bn_cmp(&scalar, &order.m, LIMBS) >= 0)
+    if (!mont_init(&field, curve->p, size) || !mont_init(&order, curve->n, size) ||
+        bn_is_zero(secret, LIMBS) || bn_cmp(secret, &order.m, LIMBS) >= 0)
         return false;
 
     const uint8_t *px = peer ? peer : curve->gx;
-    const uint8_t *py = peer ? peer + 32 : curve->gy;
-    if (!bn_from_bytes(&p.x, px, 32) || !bn_from_bytes(&p.y, py, 32) ||
+    const uint8_t *py = peer ? peer + size : curve->gy;
+    if (!bn_from_bytes(&p.x, px, size) || !bn_from_bytes(&p.y, py, size) ||
         bn_cmp(&p.x, &field.m, LIMBS) >= 0 || bn_cmp(&p.y, &field.m, LIMBS) >= 0)
         return false;
     to_mont(&field, &p.x, &p.x);
     to_mont(&field, &p.y, &p.y);
     p.z = field.one;
-
-    /* Liegt der Punkt auf der Kurve? y^2 = x^3 - 3x + b */
-    bn_t b, lhs, rhs, three;
-    bn_from_bytes(&b, curve->b, 32);
-    to_mont(&field, &b, &b);
-    mont_mul(&field, &lhs, &p.y, &p.y);
-    mont_mul(&field, &rhs, &p.x, &p.x);
-    mont_mul(&field, &rhs, &rhs, &p.x);
-    mod_add(&field, &three, &p.x, &p.x);
-    mod_add(&field, &three, &three, &p.x);
-    mod_sub(&field, &rhs, &rhs, &three);
-    mod_add(&field, &rhs, &rhs, &b);
-    if (bn_cmp(&lhs, &rhs, field.n) != 0)
+    if (!on_curve(curve, &field, &p))
         return false;
 
-    point_multiply(&field, &result, &p, &scalar);
+    point_multiply(&field, &result, &p, secret);
     if (bn_is_zero(&result.z, field.n))
         return false;
 
@@ -672,19 +695,96 @@ static bool p256_multiply(const uint8_t secret[32], const uint8_t *peer,
     mont_mul(&field, &y, &result.y, &z3);
     from_mont(&field, &x, &x);
     from_mont(&field, &y, &y);
-    bn_to_bytes(&x, out_x, 32);
-    bn_to_bytes(&y, out_y, 32);
+    bn_to_bytes(&x, out_x, size);
+    bn_to_bytes(&y, out_y, size);
     return true;
 }
 
 bool ecdh_p256_public(const uint8_t secret[32], uint8_t point[64])
 {
-    return p256_multiply(secret, NULL, point, point + 32);
+    return ec_public(KEY_EC_P256, secret, point);
 }
 
 bool ecdh_p256_shared(const uint8_t secret[32], const uint8_t peer[64],
                       uint8_t shared[32])
 {
     uint8_t y[32];
-    return p256_multiply(secret, peer, shared, y);
+    bn_t scalar;
+    return bn_from_bytes(&scalar, secret, 32) &&
+           multiply_secret(&curve_p256, &scalar, peer, shared, y);
+}
+
+bool ec_public(key_type_t type, const uint8_t *secret, uint8_t *point)
+{
+    const curve_t *curve = curve_of(type);
+    bn_t scalar;
+    return curve && bn_from_bytes(&scalar, secret, (size_t)curve->size) &&
+           multiply_secret(curve, &scalar, NULL, point, point + curve->size);
+}
+
+/* Macht aus einem Hashwert eine Zahl kleiner als die Ordnung n. */
+static void hash_to_scalar(const curve_t *curve, const mont_t *order, bn_t *out,
+                           const uint8_t *hash, size_t len)
+{
+    bn_from_bytes(out, hash, len < (size_t)curve->size ? len : (size_t)curve->size);
+    while (bn_cmp(out, &order->m, LIMBS) >= 0)
+        bn_sub(out, out, &order->m, LIMBS);
+}
+
+/* Der Einmalwert k: Hash aus Geheimnis, Nachricht und Zufall - er darf sich nie wiederholen. */
+static void one_time_value(const curve_t *curve, bn_t *k, const uint8_t *secret,
+                           const uint8_t *hash, size_t hash_len)
+{
+    uint8_t noise[32], digest[64];
+    sha512_t ctx;
+    random_bytes(noise, sizeof(noise));
+    sha512_init(&ctx);
+    sha512_update(&ctx, secret, (size_t)curve->size);
+    sha512_update(&ctx, hash, hash_len);
+    sha512_update(&ctx, noise, sizeof(noise));
+    sha512_final(&ctx, digest);
+    bn_from_bytes(k, digest, (size_t)curve->size);  /* zu groß? Dann wird neu gewürfelt. */
+    memset(digest, 0, sizeof(digest));
+}
+
+bool ecdsa_sign(key_type_t type, const uint8_t *secret, const uint8_t *hash, size_t hash_len,
+                uint8_t *r_out, uint8_t *s_out)
+{
+    const curve_t *curve = curve_of(type);
+    mont_t order;
+    bn_t d, e, k, r, s, inverse, two, exponent;
+    uint8_t x[48], y[48];
+    if (!curve)
+        return false;
+    const size_t size = (size_t)curve->size;
+    if (!mont_init(&order, curve->n, size) || !bn_from_bytes(&d, secret, size) ||
+        bn_is_zero(&d, LIMBS) || bn_cmp(&d, &order.m, LIMBS) >= 0)
+        return false;
+    hash_to_scalar(curve, &order, &e, hash, hash_len);
+    memset(&two, 0, sizeof(two));
+    two.v[0] = 2;
+    bn_sub(&exponent, &order.m, &two, LIMBS);
+    to_mont(&order, &d, &d);
+    to_mont(&order, &e, &e);
+
+    do {                                /* r und s sind so gut wie nie 0 */
+        do {
+            one_time_value(curve, &k, secret, hash, hash_len);
+        } while (!multiply_secret(curve, &k, NULL, x, y));
+        hash_to_scalar(curve, &order, &r, x, size);
+        /* s = (e + r d) / k */
+        to_mont(&order, &k, &k);
+        mont_exp(&order, &inverse, &k, &exponent);
+        to_mont(&order, &s, &r);
+        mont_mul(&order, &s, &s, &d);
+        mod_add(&order, &s, &s, &e);
+        mont_mul(&order, &s, &s, &inverse);
+        from_mont(&order, &s, &s);
+    } while (bn_is_zero(&r, LIMBS) || bn_is_zero(&s, LIMBS));
+    bn_to_bytes(&r, r_out, size);
+    bn_to_bytes(&s, s_out, size);
+    memset(&d, 0, sizeof(d));
+    memset(&k, 0, sizeof(k));
+    memset(&inverse, 0, sizeof(inverse));
+    return true;
 }

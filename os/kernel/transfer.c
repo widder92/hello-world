@@ -7,12 +7,16 @@
  * Schaltflächen oder durch Ziehen (siehe gui.h): Eigenes, auch aus anderen
  * Fenstern, auf die rechte Seite, etwas vom Server in einen eigenen Ordner -
  * links oder in einem Fenster "Dateien".
+ *
+ * Solange keine Verbindung besteht, geht es auf der rechten Seite darum, wie
+ * man sich anmeldet: mit dem Passwort oder mit einer Schlüsseldatei.
  */
 #include "apps.h"
 #include "console.h"
 #include "fs.h"
 #include "gui.h"
 #include "input.h"
+#include "keyfile.h"
 #include "listing.h"
 #include "memory.h"
 #include "settings.h"
@@ -45,6 +49,7 @@
 #define LIST_H       (ROWS * ROW_H)
 #define COLUMNS      (PANE_W / FONT_W - 1)
 #define SETTINGS     "transfer.txt"
+#define SETTINGS_MAX 1024
 #define DRAG_START   6                  /* erst ab so vielen Pixeln wird aus einem Klick ein Ziehen */
 
 #define C_BACKGROUND RGB(246, 244, 240)
@@ -60,6 +65,16 @@
 #define C_BAR        RGB(232, 230, 224)
 
 enum { F_HOST, F_PORT, F_USER, F_PASSWORD, FIELDS, FOCUS_LOCAL = FIELDS, FOCUS_REMOTE };
+#define FOCUS(which) (FOCUS_LOCAL + (which))
+
+/* Die beiden Listen */
+typedef enum { LOCAL, REMOTE } which_t;
+
+typedef struct {
+    bool *marks;                        /* je Eintrag; ".." ist keiner */
+    int marked;                         /* so viele sind markiert */
+    int cursor, anchor, top;            /* Zeilen - in einem Unterordner ist die oberste ".." */
+} pane_t;
 
 typedef enum {
     JOB_CONNECT, JOB_LIST, JOB_DOWNLOAD, JOB_UPLOAD, JOB_DELETE, JOB_MKDIR,
@@ -68,8 +83,9 @@ typedef enum {
 typedef enum {
     PROMPT_NONE,
     PROMPT_WAIT,                        /* der Helfer hat etwas gefragt und wartet */
-    PROMPT_CONFIRM,                     /* eigene Datei löschen? */
+    PROMPT_CONFIRM,                     /* Eigenes löschen? */
     PROMPT_NAME,                        /* Name für einen neuen Ordner */
+    PROMPT_KEY, PROMPT_KEY_AGAIN,       /* Passwort für einen neuen Schlüssel, zweimal */
 } prompt_t;
 
 typedef enum { ANSWER_NONE, ANSWER_YES, ANSWER_NO, ANSWER_SKIP } answer_t;
@@ -88,22 +104,25 @@ typedef struct {
     bool connected;
     char cwd[1024];
     sftp_entry_t *remote;               /* gehört dem Fenster-Task */
-    int remote_count, remote_selected, remote_top;
+    int remote_count;
     sftp_entry_t *incoming;             /* vom Helfer bereitgelegt */
     int incoming_count;
     char incoming_cwd[1024];
     bool incoming_ready;
 
+    char key[FS_PATH_MAX];              /* Anmeldung mit dieser Schlüsseldatei; "": Passwort */
+
     char folder[FS_PATH_MAX];           /* der eigene Ordner links */
     listed_t *local;                    /* FS_MAX_FILES Plätze */
-    int local_count, local_selected, local_top;
+    int local_count;
     uint32_t local_generation;
+    pane_t pane[2];
 
     /* Laufender Auftrag */
     bool busy;
     job_t job;
     char job_name[256];
-    char *names;                        /* was übertragen wird, hinter jedem ein '\n' ... */
+    char *names;                        /* was übertragen oder gelöscht wird ... */
     char job_folder[FS_PATH_MAX];       /* ... in oder aus diesem eigenen Ordner ... */
     char job_remote[1024];              /* ... und diesem auf dem Server */
     bool cancel;                        /* der Benutzer hat genug */
@@ -119,14 +138,15 @@ typedef struct {
     char prompt_yes[20];
     bool prompt_skip;                   /* auch "Überspringen" anbieten */
     answer_t answer;                    /* für den Helfer */
-    char input[64];
+    char input[64], first_input[64];
     size_t input_len;
 
     uint64_t last_click;
     int last_click_row, last_click_pane;
 
-    int press_pane;                     /* in dieser Liste ist die Maustaste gedrückt, 0: in keiner */
+    pane_t *press;                      /* in dieser Liste ist die Maustaste gedrückt */
     int press_x, press_y;
+    enum { THEN_NOTHING, THEN_ONLY_THIS, THEN_UNMARK } then;    /* beim Loslassen */
     drag_t *over;                       /* Dateien, die gerade über das Fenster gezogen werden */
     int over_x, over_y;
 } app_t;
@@ -246,15 +266,14 @@ static void exchange(app_t *app, bool upload)
     report(app, &t, good, answer == ANSWER_NO, text);
 }
 
-/* Löscht job_name auf dem Server, nach einer Rückfrage; einen Ordner mit allem darin. */
+/* Löscht names auf dem Server, nach einer Rückfrage; Ordner mit allem darin. */
 static void delete_remote(app_t *app)
 {
     tree_t t;
-    char text[sizeof(app->status)], path[1024];
+    char text[sizeof(app->status)];
     bool good = false, refused = false;
 
-    sftp_join(app->cwd, app->job_name, path, sizeof(path));
-    if (tree_plan_delete(&t, app->sftp, path, watch, app, text, sizeof(text))) {
+    if (tree_plan_delete(&t, app->sftp, app->names, app->cwd, watch, app, text, sizeof(text))) {
         tree_delete_question(&t, app->prompt_line[0], sizeof(app->prompt_line[0]),
                              app->prompt_line[1], sizeof(app->prompt_line[1]));
         refused = wait_for_answer(app, "Löschen", false) != ANSWER_YES;
@@ -271,10 +290,27 @@ static void delete_remote(app_t *app)
 
 static void remember_server(const app_t *app)
 {
-    char text[320];
-    int n = ksnprintf(text, sizeof(text), "%s\n%s\n%s\n", app->field[F_HOST],
-                      app->field[F_PORT], app->field[F_USER]);
+    char text[SETTINGS_MAX];
+    int n = ksnprintf(text, sizeof(text), "%s\n%s\n%s\n%s\n", app->field[F_HOST],
+                      app->field[F_PORT], app->field[F_USER], app->key);
     storage_save(STORAGE_SETTINGS, SETTINGS, text, (size_t)n);
+}
+
+/* false: Der Schlüssel ist nicht zu gebrauchen, unten steht der Grund. */
+static bool load_key(app_t *app, ssh_key_t **key)
+{
+    char error[200];
+    *key = NULL;
+    if (!*app->key)
+        return true;
+    const sshkey_result_t result = keyfile_load(app->key, app->field[F_PASSWORD], key, error,
+                                                sizeof(error));
+    if (result == SSHKEY_OK)
+        return true;
+    set_status(app, true, result == SSHKEY_PROTECTED ? "%s - es gehört oben ins letzte Feld" : "%s",
+               error);
+    app->focus = F_PASSWORD;
+    return false;
 }
 
 static void worker(void *arg)
@@ -291,13 +327,17 @@ static void worker(void *arg)
             set_status(app, true, "Der Port muss eine Zahl zwischen 1 und 65535 sein");
             break;
         }
+        set_status(app, false, "Verbinde mit %s ...", app->field[F_HOST]);
+        ssh_key_t *key;
+        if (!load_key(app, &key))
+            break;
         ssh_options_t options = {
             .host = app->field[F_HOST], .port = (uint16_t)port,
-            .user = app->field[F_USER], .password = app->field[F_PASSWORD],
+            .user = app->field[F_USER], .password = app->field[F_PASSWORD], .key = key,
             .trust = trust, .trust_ctx = app,
         };
-        set_status(app, false, "Verbinde mit %s ...", app->field[F_HOST]);
         app->sftp = sftp_connect(&options, error, sizeof(error));
+        sshkey_free(key);
         if (!app->sftp) {
             set_status(app, true, "%s", error);
             break;
@@ -375,6 +415,18 @@ static void start_job(app_t *app, job_t job, const char *name)
     }
 }
 
+static bool keep_names(app_t *app, const char *names)
+{
+    const size_t size = strlen(names) + 1;
+    kfree(app->names);
+    app->names = kmalloc(size);
+    if (app->names)
+        memcpy(app->names, names, size);
+    else
+        set_status(app, true, "Dafür reicht der Speicher nicht");
+    return app->names != NULL;
+}
+
 /*
  * Überträgt Dateien und ganze Ordner. names wie bei tree_plan(): beim Hochladen
  * eigene Pfade, sonst Namen aus dem Ordner, der rechts zu sehen ist.
@@ -382,15 +434,8 @@ static void start_job(app_t *app, job_t job, const char *name)
 static void start_exchange(app_t *app, bool upload, const char *names, const char *folder,
                            const char *remote)
 {
-    if (app->busy)
+    if (app->busy || !keep_names(app, names))
         return;
-    size_t size = strlen(names) + 1;
-    app->names = kmalloc(size);
-    if (!app->names) {
-        set_status(app, true, "Dafür reicht der Speicher nicht");
-        return;
-    }
-    memcpy(app->names, names, size);
     strlcpy(app->job_folder, folder, sizeof(app->job_folder));
     strlcpy(app->job_remote, remote, sizeof(app->job_remote));
     set_status(app, false, "");
@@ -407,87 +452,249 @@ static bool can_cancel(const app_t *app)
 
 /* --- Listen ----------------------------------------------------------------------------------- */
 
-static void refresh_local(app_t *app)
+static pane_t *pane_of(app_t *app, which_t which)
 {
-    if (app->local_generation == fs_generation())
-        return;
-    app->local_generation = fs_generation();
-    while (!fs_is_folder(app->folder))  /* gelöscht oder umbenannt */
-        fs_parent(app->folder, app->folder);
-    app->local_count = list_folder(app->folder, false, SORT_NAME, false, app->local, FS_MAX_FILES);
+    return &app->pane[which];
 }
 
-static void show_local(app_t *app, const char *folder)
+static int entries(const app_t *app, which_t which)
 {
-    strlcpy(app->folder, folder, sizeof(app->folder));
-    app->local_selected = app->local_top = 0;
-    app->local_generation = fs_generation() - 1;
-    refresh_local(app);
+    return which == LOCAL ? app->local_count : app->remote_count;
 }
 
-/* Auch links ist Zeile 0 in einem Unterordner "..". */
-static int local_rows(const app_t *app)
+/* 1, wenn die oberste Zeile ".." ist, sonst 0 */
+static int parent_rows(const app_t *app, which_t which)
 {
-    return app->local_count + (*app->folder ? 1 : 0);
+    return which == LOCAL ? *app->folder != '\0' : app->connected && strcmp(app->cwd, "/") != 0;
+}
+
+static int rows(const app_t *app, which_t which)
+{
+    return entries(app, which) + parent_rows(app, which);
 }
 
 static const listed_t *local_entry(const app_t *app, int row)
 {
-    if (*app->folder)
-        row--;
+    row -= parent_rows(app, LOCAL);
     return row >= 0 && row < app->local_count ? &app->local[row] : NULL;
-}
-
-/* Zeile 0 des Server-Ordners ist ".." (außer ganz oben). */
-static bool has_parent(const app_t *app)
-{
-    return app->connected && strcmp(app->cwd, "/") != 0;
-}
-
-static int remote_rows(const app_t *app)
-{
-    return app->remote_count + (has_parent(app) ? 1 : 0);
 }
 
 static const sftp_entry_t *remote_entry(const app_t *app, int row)
 {
-    if (has_parent(app))
-        row--;
+    row -= parent_rows(app, REMOTE);
     return row >= 0 && row < app->remote_count ? &app->remote[row] : NULL;
+}
+
+static const char *entry_name(const app_t *app, which_t which, int i)
+{
+    return which == LOCAL ? app->local[i].name : app->remote[i].name;
+}
+
+/* --- Markieren --- */
+
+static bool is_marked(const app_t *app, which_t which, int row)
+{
+    const int i = row - parent_rows(app, which);
+    return i >= 0 && i < entries(app, which) && app->pane[which].marks[i];
+}
+
+static void mark(app_t *app, which_t which, int row, bool on)
+{
+    pane_t *p = pane_of(app, which);
+    const int i = row - parent_rows(app, which);
+    if (i < 0 || i >= entries(app, which) || p->marks[i] == on)
+        return;                         /* ".." bleibt immer außen vor */
+    p->marks[i] = on;
+    p->marked += on ? 1 : -1;
+}
+
+static void mark_none(app_t *app, which_t which)
+{
+    for (int i = 0; i < entries(app, which); i++)
+        app->pane[which].marks[i] = false;
+    app->pane[which].marked = 0;
+}
+
+static void mark_only(app_t *app, which_t which, int row)
+{
+    pane_t *p = pane_of(app, which);
+    mark_none(app, which);
+    mark(app, which, row, true);
+    p->cursor = p->anchor = row;
+}
+
+/* Alles vom Anker bis hierher */
+static void mark_to(app_t *app, which_t which, int row)
+{
+    pane_t *p = pane_of(app, which);
+    const int from = p->anchor < row ? p->anchor : row, to = p->anchor < row ? row : p->anchor;
+    mark_none(app, which);
+    for (int i = from; i <= to; i++)
+        mark(app, which, i, true);
+    p->cursor = row;
+}
+
+static int first_marked(const app_t *app, which_t which)
+{
+    int row = 0;
+    while (row < rows(app, which) && !is_marked(app, which, row))
+        row++;
+    return row;
+}
+
+/*
+ * Die Namen von allem, was markiert ist, hinter jedem das Zeichen end; folder
+ * kommt davor, wenn er nicht "" ist. NULL: nichts markiert oder kein Speicher.
+ * Ein Name, in dem end selbst vorkommt, fehlt: Daraus würden sonst zwei.
+ */
+static char *marked_names(const app_t *app, which_t which, const char *folder, char end)
+{
+    const bool *marks = app->pane[which].marks;
+    size_t size = 1, n = 0;
+    for (int i = 0; i < entries(app, which); i++)
+        size += marks[i] ? strlen(folder) + strlen(entry_name(app, which, i)) + 2 : 0;
+    char *names = size > 1 ? kmalloc(size) : NULL;
+    if (!names)
+        return NULL;
+    for (int i = 0; i < entries(app, which); i++) {
+        const char *name = entry_name(app, which, i);
+        bool usable = marks[i];
+        for (const char *p = name; usable && *p; p++)
+            usable = *p != end;
+        if (usable)
+            n += (size_t)ksnprintf(names + n, size - n, "%s%s%s%c", folder, *folder ? "/" : "",
+                                   name, end);
+    }
+    names[n] = '\0';
+    return names;
+}
+
+/* Steht name in der Liste names (hinter jedem ein '/')? */
+static bool listed(const char *names, const char *name)
+{
+    while (*names) {
+        const char *p = name;
+        while (*p && *p == *names) {
+            p++;
+            names++;
+        }
+        if (!*p && *names == '/')
+            return true;
+        while (*names++ != '/')
+            ;
+    }
+    return false;
+}
+
+/* Was in einer Liste ausgewählt ist, über ein Neulesen hinweg */
+typedef struct {
+    char *names;                        /* die markierten, hinter jedem ein '/' */
+    char cursor[256];
+    int first;                          /* die erste markierte Zeile */
+} kept_t;
+
+static void keep_marks(const app_t *app, which_t which, kept_t *kept)
+{
+    const int i = app->pane[which].cursor - parent_rows(app, which);
+    kept->names = marked_names(app, which, "", '/');
+    kept->first = first_marked(app, which);
+    strlcpy(kept->cursor, i >= 0 && i < entries(app, which) ? entry_name(app, which, i) : "",
+            sizeof(kept->cursor));
+}
+
+/*
+ * Markiert wieder, was es vorher war; neu gelesen ist die Liste, und markiert
+ * ist darin nichts. Gibt es nichts davon mehr, trifft es die nachgerückte Zeile.
+ */
+static void restore_marks(app_t *app, which_t which, kept_t *kept)
+{
+    pane_t *p = pane_of(app, which);
+    const int above = parent_rows(app, which), last = rows(app, which) - 1;
+    int cursor = -1;
+    for (int i = 0; i < entries(app, which); i++) {
+        const char *name = entry_name(app, which, i);
+        mark(app, which, i + above, kept->names && listed(kept->names, name));
+        if (strcmp(name, kept->cursor) == 0)
+            cursor = i + above;
+    }
+    if (kept->names && p->marked == 0)
+        mark_only(app, which, kept->first < last ? kept->first : last);
+    else if (cursor >= 0 || p->marked > 0)
+        p->cursor = cursor >= 0 ? cursor : first_marked(app, which);
+    if (p->cursor > last)
+        p->cursor = last;
+    if (p->cursor < 0)
+        p->cursor = 0;
+    p->anchor = p->cursor;
+    kfree(kept->names);
+    kept->names = NULL;
+}
+
+/* --- Neu lesen --- */
+
+static void refresh_local(app_t *app)
+{
+    if (app->local_generation == fs_generation())
+        return;
+    kept_t kept;
+    keep_marks(app, LOCAL, &kept);
+    mark_none(app, LOCAL);
+    app->local_generation = fs_generation();
+    while (!fs_is_folder(app->folder))  /* gelöscht oder umbenannt */
+        fs_parent(app->folder, app->folder);
+    app->local_count = list_folder(app->folder, false, SORT_NAME, false, app->local, FS_MAX_FILES);
+    restore_marks(app, LOCAL, &kept);
+}
+
+static void show_local(app_t *app, const char *folder)
+{
+    mark_none(app, LOCAL);
+    strlcpy(app->folder, folder, sizeof(app->folder));
+    app->local_generation = fs_generation() - 1;
+    refresh_local(app);
+    app->pane[LOCAL].top = 0;
+    mark_only(app, LOCAL, 0);
 }
 
 static void take_incoming(app_t *app)
 {
     if (!app->incoming_ready)
         return;
-    bool same = strcmp(app->cwd, app->incoming_cwd) == 0;
+    const bool same = strcmp(app->cwd, app->incoming_cwd) == 0;
+    kept_t kept = { 0 };
+    if (same)
+        keep_marks(app, REMOTE, &kept);
+    pane_t *p = pane_of(app, REMOTE);
     kfree(app->remote);
+    kfree(p->marks);
     app->remote = app->incoming;
     app->remote_count = app->incoming_count;
     strlcpy(app->cwd, app->incoming_cwd, sizeof(app->cwd));
     app->incoming = NULL;
     app->incoming_ready = false;
+    p->marks = kzalloc((size_t)app->remote_count + 1);
+    p->marked = 0;
+    if (!p->marks) {
+        app->remote_count = 0;
+        set_status(app, true, "Dafür reicht der Speicher nicht");
+    }
+    restore_marks(app, REMOTE, &kept);
     if (!same) {
-        app->remote_selected = 0;
-        app->remote_top = 0;
-    } else if (app->remote_selected >= remote_rows(app)) {
-        app->remote_selected = remote_rows(app) ? remote_rows(app) - 1 : 0;
+        p->top = 0;
+        mark_only(app, REMOTE, 0);
     }
 }
 
-/* Hält die Auswahl im sichtbaren Ausschnitt. */
-static void clamp(const app_t *app, int count, int *selected, int *top)
+/* Hält den Cursor im sichtbaren Ausschnitt. */
+static void reveal(app_t *app, which_t which)
 {
-    if (*selected >= count)
-        *selected = count ? count - 1 : 0;
-    if (*selected < 0)
-        *selected = 0;
-    if (*selected < *top)
-        *top = *selected;
-    if (*selected >= *top + ROWS)
-        *top = *selected - ROWS + 1;
-    if (*top < 0)
-        *top = 0;
+    pane_t *p = pane_of(app, which);
+    if (p->cursor < p->top)
+        p->top = p->cursor;
+    if (p->cursor >= p->top + ROWS)
+        p->top = p->cursor - ROWS + 1;
+    if (p->top < 0)
+        p->top = 0;
 }
 
 /* --- Zeichnen ---------------------------------------------------------------------------------- */
@@ -520,6 +727,24 @@ static rect_t button_rect(const app_t *app, int i)
 }
 
 /* Die Schaltflächen unten rechts, von rechts gezählt: 0 ist "Abbrechen". */
+/* Schaltflächen rechts, solange keine Verbindung besteht */
+enum { K_USE, K_NEW, K_PASSWORD, KEY_BUTTONS };
+static const char *const key_label[KEY_BUTTONS] = {
+    "Als Schlüssel verwenden", "Neuer Schlüssel ...", "Mit Passwort anmelden",
+};
+#define KEY_BUTTON_ROW 9                /* so viele Zeilen unter dem Anfang der Liste */
+
+static bool key_button_shown(const app_t *app, int i)
+{
+    return !app->connected && (i == K_PASSWORD) == (*app->key != '\0');
+}
+
+static rect_t key_rect(const app_t *app, int i)
+{
+    return rect_make(RIGHT_X + 12 + (i == K_NEW ? 208 : 0), LIST_Y + 12 + KEY_BUTTON_ROW * ROW_H,
+                     i == K_NEW ? 160 : 200, BUTTON_H);
+}
+
 static rect_t answer_rect(const app_t *app, int i)
 {
     return rect_make(WIDTH - MARGIN - 110 - i * 116, STATUS_Y, 110, BUTTON_H);
@@ -575,33 +800,41 @@ static void format_size(uint64_t bytes, char *out, size_t size)
         ksnprintf(out, size, "%llu MB", bytes / (1024 * 1024));
 }
 
-static void draw_row(const app_t *app, surface_t *s, int x, int row, const char *name,
-                     const char *detail, bool selected, bool focused, color_t color)
+static void draw_row(const app_t *app, surface_t *s, which_t which, int row, const char *name,
+                     const char *detail, color_t color)
 {
+    const pane_t *p = &app->pane[which];
+    const int x = which == LOCAL ? LEFT_X : RIGHT_X, y = LIST_Y + (row - p->top) * ROW_H;
+    const bool focused = app->focus == FOCUS(which), here = row == p->cursor;
     char shown[200];
-    int y = LIST_Y + row * ROW_H;
-    if (selected)
+    if (is_marked(app, which, row) || (here && row < parent_rows(app, which)))
         gfx_fill(s, x + 1, y, PANE_W - 2, ROW_H, focused ? C_SELECTED : C_BAR);
+    if (here && focused && (p->marked != 1 || !is_marked(app, which, row)))
+        gfx_frame(s, x + 1, y, PANE_W - 2, ROW_H, C_FOCUS);
     fit(name, COLUMNS - 11, shown, sizeof(shown));
     gfx_text(s, x + 6, y + 1, shown, color, false);
     gfx_text(s, x + PANE_W - 6 - gfx_text_width(detail), y + 1, detail, C_MUTED, false);
 }
 
-static void draw_pane(const app_t *app, surface_t *s, int x, const char *title,
-                      bool focused)
+static void draw_pane(const app_t *app, surface_t *s, which_t which, const char *title)
 {
-    char shown[200];
-    fit(title, COLUMNS, shown, sizeof(shown));
+    const int x = which == LOCAL ? LEFT_X : RIGHT_X, marked = app->pane[which].marked;
+    char shown[200], count[32] = "";
+    if (marked > 1)
+        ksnprintf(count, sizeof(count), "%d markiert", marked);
+    const int width = gfx_text_width(count);
+    fit(title, COLUMNS - width / FONT_W, shown, sizeof(shown));
     gfx_text(s, x + 2, HEADER_Y, shown, C_TEXT, true);
+    gfx_text(s, x + PANE_W - 6 - width, HEADER_Y, count, C_FOCUS, false);
     gfx_fill(s, x, LIST_Y - 2, PANE_W, LIST_H + 4, C_FIELD);
-    gfx_frame(s, x, LIST_Y - 2, PANE_W, LIST_H + 4, focused ? C_FOCUS : C_BORDER);
+    gfx_frame(s, x, LIST_Y - 2, PANE_W, LIST_H + 4, app->focus == FOCUS(which) ? C_FOCUS : C_BORDER);
 }
 
 /* --- Wohin kommt, was hier losgelassen wird? --- */
 
-static rect_t pane_rect(const app_t *app, int pane)
+static rect_t pane_rect(const app_t *app, which_t which)
 {
-    return rect_make(pane == FOCUS_LOCAL ? LEFT_X : RIGHT_X, LIST_Y - 2, PANE_W, LIST_H + 4);
+    return rect_make(which == LOCAL ? LEFT_X : RIGHT_X, LIST_Y - 2, PANE_W, LIST_H + 4);
 }
 
 /*
@@ -610,7 +843,7 @@ static rect_t pane_rect(const app_t *app, int pane)
  * den Ordner, der zu sehen ist, oder in den, auf dessen Zeile der Zeiger steht.
  */
 typedef struct {
-    enum { DROP_NONE, DROP_DOWNLOAD, DROP_UPLOAD } action;
+    enum { DROP_NONE, DROP_DOWNLOAD, DROP_UPLOAD, DROP_KEY } action;
     char folder[1024];
     rect_t where;                       /* das wird hervorgehoben */
 } target_t;
@@ -618,35 +851,73 @@ typedef struct {
 static void drop_at(const app_t *app, const drag_t *d, int x, int y, target_t *to)
 {
     to->action = DROP_NONE;
-    if (!app->connected || app->busy || app->prompt != PROMPT_NONE)
+    if (app->busy || app->prompt != PROMPT_NONE)
         return;
     const bool upload = d->kind == DRAG_FILES;
-    if (!upload && d->kind != DRAG_FOREIGN)
+    if (!upload && (d->kind != DRAG_FOREIGN || !app->connected))
         return;
-    to->where = pane_rect(app, upload ? FOCUS_REMOTE : FOCUS_LOCAL);
+    to->where = pane_rect(app, upload ? REMOTE : LOCAL);
     if (!rect_contains(to->where, x, y))
         return;
+    if (!app->connected) {
+        to->action = d->count == 1 ? DROP_KEY : DROP_NONE;
+        return;
+    }
     to->action = upload ? DROP_UPLOAD : DROP_DOWNLOAD;
     strlcpy(to->folder, upload ? app->cwd : app->folder, sizeof(to->folder));
 
     const int row = y >= LIST_Y ? (y - LIST_Y) / ROW_H : ROWS;
     bool into = false;
     if (row < ROWS && upload) {
-        const sftp_entry_t *e = remote_entry(app, app->remote_top + row);
+        const sftp_entry_t *e = remote_entry(app, app->pane[REMOTE].top + row);
         into = e && e->directory;
         if (into)
             sftp_join(app->cwd, e->name, to->folder, sizeof(to->folder));
     } else if (row < ROWS) {
-        const listed_t *f = local_entry(app, app->local_top + row);
+        const listed_t *f = local_entry(app, app->pane[LOCAL].top + row);
         into = f && f->folder && fs_join(app->folder, f->name, to->folder);
     }
     if (into)
         to->where = rect_make(to->where.x + 1, LIST_Y + row * ROW_H, PANE_W - 2, ROW_H);
 }
 
+/* Rechts, solange keine Verbindung besteht */
+static void draw_login(const app_t *app, surface_t *s)
+{
+    static const char *const with_password[] = {
+        "Oben Server, Benutzer und Passwort eintragen,", "dann \"Verbinden\" (oder Enter).", "",
+        "Die Verbindung läuft über SFTP - verschlüsselt.", "",
+        "Statt mit dem Passwort geht es auch mit einem", "Schlüssel: seine Datei links markieren oder",
+        "hierher ziehen. Oder einen neuen anlegen:",
+    };
+    char with_key[8][80];
+    const char *name = fs_base_name(app->key);
+    char file[FS_NAME_MAX];
+    fit(name, 34, file, sizeof(file));
+    ksnprintf(with_key[0], 80, "Anmeldung mit dem Schlüssel");
+    ksnprintf(with_key[1], 80, "%s", file);
+    ksnprintf(with_key[2], 80, "%s", "");
+    ksnprintf(with_key[3], 80, "Oben Server und Benutzer eintragen. Das letzte");
+    ksnprintf(with_key[4], 80, "Feld ist für das Passwort des Schlüssels.");
+    ksnprintf(with_key[5], 80, "%s", "");
+    ksnprintf(with_key[6], 80, "Der Server muss ihn kennen: Dort gehört hin, was");
+    ksnprintf(with_key[7], 80, "in %s.pub steht.", file);
+    for (int i = 0; i < 8; i++) {
+        const bool marked = *app->key && i == 1;
+        gfx_text(s, RIGHT_X + 12, LIST_Y + 12 + i * ROW_H, *app->key ? with_key[i] : with_password[i],
+                 marked ? C_TEXT : C_MUTED, marked);
+    }
+    for (int i = 0; i < KEY_BUTTONS; i++) {
+        if (key_button_shown(app, i))
+            ui_button(s, key_rect(app, i), key_label[i], false);
+    }
+}
+
 static void draw(app_t *app)
 {
-    static const char *const hint[FIELDS] = { "Server", "Port 22", "Benutzer", "Passwort" };
+    const char *const hint[FIELDS] = {
+        "Server", "Port 22", "Benutzer", *app->key ? "Schlüssel-Passwort" : "Passwort",
+    };
     surface_t *s = window_surface(app->window);
     char text[FS_PATH_MAX + 80], detail[32];
 
@@ -690,16 +961,14 @@ static void draw(app_t *app)
     /* Links: eigene Dateien */
     ksnprintf(text, sizeof(text), "%s%s", *app->folder ? app->folder : "Eigene Dateien",
               storage_available() ? "" : " (nur Arbeitsspeicher!)");
-    draw_pane(app, s, LEFT_X, text, app->focus == FOCUS_LOCAL);
-    clamp(app, local_rows(app), &app->local_selected, &app->local_top);
-    for (int row = 0; row < ROWS && app->local_top + row < local_rows(app); row++) {
-        int index = app->local_top + row;
-        const listed_t *f = local_entry(app, index);
+    draw_pane(app, s, LOCAL, text);
+    reveal(app, LOCAL);
+    for (int row = app->pane[LOCAL].top, n = 0; n < ROWS && row < rows(app, LOCAL); row++, n++) {
+        const listed_t *f = local_entry(app, row);
         strlcpy(detail, f && f->folder ? "Ordner" : "eine Ebene höher", sizeof(detail));
         if (f && !f->folder)
             format_size(f->size, detail, sizeof(detail));
-        draw_row(app, s, LEFT_X, row, f ? f->name : "..", detail, index == app->local_selected,
-                 app->focus == FOCUS_LOCAL,
+        draw_row(app, s, LOCAL, row, f ? f->name : "..", detail,
                  !f || f->folder ? C_FOLDER : f->saved || f->builtin ? C_TEXT : C_ERROR);
     }
 
@@ -708,33 +977,20 @@ static void draw(app_t *app)
         ksnprintf(text, sizeof(text), "Server: %s", app->cwd);
     else
         strlcpy(text, "Server (nicht verbunden)", sizeof(text));
-    draw_pane(app, s, RIGHT_X, text, app->focus == FOCUS_REMOTE);
+    draw_pane(app, s, REMOTE, text);
     if (app->connected) {
-        int rows = remote_rows(app);
-        clamp(app, rows, &app->remote_selected, &app->remote_top);
-        for (int row = 0; row < ROWS && app->remote_top + row < rows; row++) {
-            int index = app->remote_top + row;
-            const sftp_entry_t *e = remote_entry(app, index);
-            bool selected = index == app->remote_selected;
-            if (!e) {
-                draw_row(app, s, RIGHT_X, row, "..", "eine Ebene höher", selected,
-                         app->focus == FOCUS_REMOTE, C_FOLDER);
-            } else if (e->directory) {
-                draw_row(app, s, RIGHT_X, row, e->name, "Ordner", selected,
-                         app->focus == FOCUS_REMOTE, C_FOLDER);
-            } else {
+        reveal(app, REMOTE);
+        for (int row = app->pane[REMOTE].top, n = 0; n < ROWS && row < rows(app, REMOTE);
+             row++, n++) {
+            const sftp_entry_t *e = remote_entry(app, row);
+            strlcpy(detail, e ? "Ordner" : "eine Ebene höher", sizeof(detail));
+            if (e && !e->directory)
                 format_size(e->size, detail, sizeof(detail));
-                draw_row(app, s, RIGHT_X, row, e->name, detail, selected,
-                         app->focus == FOCUS_REMOTE, C_TEXT);
-            }
+            draw_row(app, s, REMOTE, row, e ? e->name : "..", detail,
+                     !e || e->directory ? C_FOLDER : C_TEXT);
         }
     } else {
-        gfx_text(s, RIGHT_X + 12, LIST_Y + 12,
-                 "Oben Server, Benutzer und Passwort eintragen,", C_MUTED, false);
-        gfx_text(s, RIGHT_X + 12, LIST_Y + 12 + ROW_H,
-                 "dann \"Verbinden\" (oder Enter).", C_MUTED, false);
-        gfx_text(s, RIGHT_X + 12, LIST_Y + 12 + 3 * ROW_H,
-                 "Die Verbindung läuft über SFTP - verschlüsselt.", C_MUTED, false);
+        draw_login(app, s);
     }
 
     if (app->over) {
@@ -757,6 +1013,18 @@ static void draw(app_t *app)
         gfx_fill(s, end + 1, STATUS_Y + 6, 2, FONT_H, C_TEXT);
         gfx_text(s, WIDTH - MARGIN - 28 * FONT_W, STATUS_Y + 6,
                  "Enter anlegen   Esc abbrechen", C_MUTED, false);
+    } else if (app->prompt == PROMPT_KEY || app->prompt == PROMPT_KEY_AGAIN) {
+        const char *ask = app->prompt == PROMPT_KEY
+                              ? "Passwort, das den neuen Schlüssel schützt (leer: keins): "
+                              : "Noch einmal dasselbe Passwort: ";
+        int end = gfx_text(s, MARGIN, STATUS_Y + 6, ask, C_TEXT, true);
+        for (size_t i = 0; i < app->input_len; i++) {
+            if (((uint8_t)app->input[i] & 0xC0) != 0x80 && end < WIDTH - MARGIN - 30 * FONT_W)
+                end = gfx_text(s, end, STATUS_Y + 6, "*", C_TEXT, true);
+        }
+        gfx_fill(s, end + 1, STATUS_Y + 6, 2, FONT_H, C_TEXT);
+        gfx_text(s, WIDTH - MARGIN - 27 * FONT_W, STATUS_Y + 6, "Enter weiter  Esc abbrechen", C_MUTED,
+                 false);
     } else if (app->prompt != PROMPT_NONE) {
         int columns = (yes_rect(app).x - 2 * MARGIN) / FONT_W;
         fit(app->prompt_line[0], columns, text, sizeof(text));
@@ -790,7 +1058,7 @@ static void draw(app_t *app)
         gfx_text(s, MARGIN, STATUS_Y + 6, text, C_TEXT, false);
     } else {
         fit(app->status[0] ? app->status
-                           : "Tab wechselt die Seite, Enter öffnet, Entf löscht. Ziehen überträgt, auch Ordner.",
+                           : "Tab wechselt die Seite, Enter öffnet, Entf löscht, Strg+Klick markiert mehrere. Ziehen überträgt.",
             (WIDTH - 2 * MARGIN) / FONT_W, text, sizeof(text));
         gfx_text(s, MARGIN, STATUS_Y + 6, text,
                  !app->status[0] ? C_MUTED : app->status_error ? C_ERROR : C_GOOD, false);
@@ -801,11 +1069,6 @@ static void draw(app_t *app)
 }
 
 /* --- Aktionen ---------------------------------------------------------------------------------- */
-
-static const listed_t *selected_local(const app_t *app)
-{
-    return local_entry(app, app->local_selected);
-}
 
 static bool need_connection(app_t *app)
 {
@@ -830,39 +1093,47 @@ static void action_connect(app_t *app)
     }
 }
 
-/* Der Pfad des Gewählten mit '\n' dahinter, wie beim Ziehen; false: Da ist nichts. */
-static bool chosen_path(const app_t *app, const listed_t *f, char *out)
+/* Wie marked_names(); ist nichts dabei, steht unten, warum. */
+static char *chosen(app_t *app, which_t which, const char *folder, char end)
 {
-    char path[FS_PATH_MAX];
-    if (!f || !fs_join(app->folder, f->name, path))
-        return false;
-    ksnprintf(out, FS_PATH_MAX + 1, "%s\n", path);
-    return true;
+    char *names = marked_names(app, which, folder, end);
+    if (names && *names)
+        return names;
+    if (names)
+        set_status(app, true, "Namen mit einem Zeilenumbruch gehen hier nicht");
+    else if (app->pane[which].marked)
+        set_status(app, true, "Dafür reicht der Speicher nicht");
+    else
+        set_status(app, true, "Erst in der Liste etwas auswählen");
+    kfree(names);
+    return NULL;
 }
 
 static void action_upload(app_t *app)
 {
-    char path[FS_PATH_MAX + 1];
-    if (need_connection(app) && chosen_path(app, selected_local(app), path))
-        start_exchange(app, true, path, app->folder, app->cwd);
+    char *paths = need_connection(app) ? chosen(app, LOCAL, app->folder, '\n') : NULL;
+    if (paths)
+        start_exchange(app, true, paths, app->folder, app->cwd);
+    kfree(paths);
 }
 
 static void action_download(app_t *app)
 {
-    char name[FS_PATH_MAX + 1];
-    const sftp_entry_t *e = remote_entry(app, app->remote_selected);
-    if (!need_connection(app) || !e)
-        return;
-    ksnprintf(name, sizeof(name), "%s\n", e->name);
-    start_exchange(app, false, name, app->folder, app->cwd);
+    char *names = need_connection(app) ? chosen(app, REMOTE, "", '\n') : NULL;
+    if (names)
+        start_exchange(app, false, names, app->folder, app->cwd);
+    kfree(names);
 }
 
 static void action_open_remote(app_t *app)
 {
-    const sftp_entry_t *e = remote_entry(app, app->remote_selected);
-    if (!app->connected || app->remote_selected >= remote_rows(app))
+    const int row = app->pane[REMOTE].cursor;
+    const sftp_entry_t *e = remote_entry(app, row);
+    if (!app->connected || row >= rows(app, REMOTE))
         return;
-    if (!e)
+    if (app->pane[REMOTE].marked > 1)
+        action_download(app);
+    else if (!e)
         start_job(app, JOB_LIST, "..");
     else if (e->directory)
         start_job(app, JOB_LIST, e->name);
@@ -874,8 +1145,8 @@ static void action_open_remote(app_t *app)
 static void action_edit(app_t *app)
 {
     char path[FS_PATH_MAX];
-    const listed_t *f = selected_local(app);
-    if (app->local_selected >= local_rows(app))
+    const listed_t *f = local_entry(app, app->pane[LOCAL].cursor);
+    if (app->pane[LOCAL].cursor >= rows(app, LOCAL))
         return;
     if (!f) {
         fs_parent(app->folder, path);
@@ -891,36 +1162,63 @@ static void action_edit(app_t *app)
 
 static void action_delete_local(app_t *app)
 {
-    const listed_t *f = selected_local(app);
-    if (!f)
+    char *paths = chosen(app, LOCAL, app->folder, '\n'), path[FS_PATH_MAX];
+    const char *p = paths;
+    const bool kept = paths && keep_names(app, paths);
+    if (!kept || !fs_next_path(&p, path)) {
+        kfree(paths);
         return;
-    strlcpy(app->job_name, f->name, sizeof(app->job_name));
-    ksnprintf(app->prompt_line[0], sizeof(app->prompt_line[0]),
-              f->folder ? "Eigenen Ordner %s mit allem darin löschen?" : "Eigene Datei %s löschen?",
-              f->name);
+    }
+    const int count = fs_count_paths(paths);
+    if (count > 1)
+        ksnprintf(app->prompt_line[0], sizeof(app->prompt_line[0]),
+                  "%d eigene Einträge löschen, Ordner mit allem darin?", count);
+    else
+        ksnprintf(app->prompt_line[0], sizeof(app->prompt_line[0]),
+                  fs_is_folder(path) ? "Eigenen Ordner %s mit allem darin löschen?"
+                                     : "Eigene Datei %s löschen?", fs_base_name(path));
     strlcpy(app->prompt_line[1], "Aus dem Papierkorb lässt sich das zurückholen.",
             sizeof(app->prompt_line[1]));
     strlcpy(app->prompt_yes, "Löschen", sizeof(app->prompt_yes));
-    app->prompt = PROMPT_CONFIRM;       /* weiter geht es in confirmed() */
+    app->prompt = PROMPT_CONFIRM;       /* weiter geht es in answered() */
     sound_play(SOUND_NOTIFY);
+    kfree(paths);
 }
 
 static void action_delete_remote(app_t *app)
 {
-    const sftp_entry_t *e = remote_entry(app, app->remote_selected);
-    if (need_connection(app) && e)
-        start_job(app, JOB_DELETE, e->name);
+    char *names = need_connection(app) ? chosen(app, REMOTE, "", '/') : NULL;
+    if (names && !app->busy && keep_names(app, names)) {
+        set_status(app, false, "");
+        start_job(app, JOB_DELETE, NULL);
+    }
+    kfree(names);
 }
 
-/* Die eigene Datei darf weg. */
-static void confirmed(app_t *app)
+/* Legt Eigenes in den Papierkorb. */
+static void trash_paths(app_t *app, const char *paths)
 {
-    char path[FS_PATH_MAX];
-    int err = fs_join(app->folder, app->job_name, path) ? fs_trash(path) : FS_ERR_LONG;
-    if (err == FS_OK)
-        set_status(app, false, "%s liegt im Papierkorb", app->job_name);
+    char path[FS_PATH_MAX], name[FS_PATH_MAX] = "";
+    int count = 0, failed = 0, error = FS_OK;
+    while (fs_next_path(&paths, path)) {
+        const int err = fs_trash(path);
+        count++;
+        if (err != FS_OK)
+            failed++;
+        if (failed <= (err != FS_OK)) { /* das Letzte, das gelang, oder das Erste, das scheiterte */
+            strlcpy(name, fs_base_name(path), sizeof(name));
+            error = err;
+        }
+    }
+    if (failed > 1)
+        set_status(app, true, "%d von %d ließen sich nicht löschen - %s: %s", failed, count, name,
+                   fs_error_text(error));
+    else if (failed)
+        set_status(app, true, "%s ließ sich nicht löschen: %s", name, fs_error_text(error));
+    else if (count > 1)
+        set_status(app, false, "%d Einträge liegen im Papierkorb", count);
     else
-        set_status(app, true, "%s ließ sich nicht löschen: %s", app->job_name, fs_error_text(err));
+        set_status(app, false, "%s liegt im Papierkorb", name);
 }
 
 /* Eine Antwort auf die Rückfrage, die gerade unten steht */
@@ -932,31 +1230,130 @@ static void answered(app_t *app, answer_t answer)
     } else {
         app->prompt = PROMPT_NONE;
         if (answer == ANSWER_YES)
-            confirmed(app);
+            trash_paths(app, app->names);
+        kfree(app->names);
+        app->names = NULL;
     }
 }
 
 /* --- Ziehen --- */
 
-/* Die Maus bewegt sich mit gedrückter Taste: Was gewählt ist, hängt sich an den Zeiger. */
+/* Die Maus bewegt sich mit gedrückter Taste: Alles Markierte hängt sich an den Zeiger. */
 static void drag_move(app_t *app, int x, int y)
 {
-    char path[FS_PATH_MAX + 1];
     int dx = x - app->press_x, dy = y - app->press_y;
-    if (!app->press_pane || dx * dx + dy * dy < DRAG_START * DRAG_START)
+    if (!app->press || dx * dx + dy * dy < DRAG_START * DRAG_START)
         return;
-    const bool local = app->press_pane == FOCUS_LOCAL;
-    const listed_t *f = local ? selected_local(app) : NULL;
-    const sftp_entry_t *e = local ? NULL : remote_entry(app, app->remote_selected);
-    app->press_pane = 0;
-    if (e)
-        ksnprintf(path, sizeof(path), "%s\n", e->name);
-    else if (!chosen_path(app, f, path))
+    const which_t which = app->press == pane_of(app, LOCAL) ? LOCAL : REMOTE;
+    const int row = app->press->cursor;
+    const listed_t *f = which == LOCAL ? local_entry(app, row) : NULL;
+    const sftp_entry_t *e = which == REMOTE ? remote_entry(app, row) : NULL;
+    app->press = NULL;
+    if (!f && !e)
         return;                         /* ".." lässt sich nicht ziehen */
-    if (!window_start_drag(app->window, e ? DRAG_FOREIGN : DRAG_FILES, path,
-                           f ? f->type->icon
-                           : e->directory ? ICON_FOLDER : file_type(e->name)->icon))
+    char *names = chosen(app, which, which == LOCAL ? app->folder : "", '\n');
+    if (names && !window_start_drag(app->window, e ? DRAG_FOREIGN : DRAG_FILES, names,
+                                    f ? f->type->icon
+                                    : e->directory ? ICON_FOLDER : file_type(e->name)->icon))
         set_status(app, true, "Dafür reicht der Speicher nicht");
+    kfree(names);
+}
+
+/* Die Maustaste ist wieder oben, und gezogen wurde nichts. */
+static void released(app_t *app)
+{
+    if (app->press && app->then != THEN_NOTHING) {
+        const which_t which = app->press == pane_of(app, LOCAL) ? LOCAL : REMOTE;
+        if (app->then == THEN_UNMARK)
+            mark(app, which, app->press->cursor, false);
+        else
+            mark_only(app, which, app->press->cursor);
+    }
+    app->press = NULL;
+}
+
+/* --- Anmeldung mit einem Schlüssel --- */
+
+/* Nimmt diese Datei zum Anmelden, wenn sie dafür taugt. */
+static void use_key(app_t *app, const char *path)
+{
+    char error[200];
+    ssh_key_t *key;
+    const sshkey_result_t result = keyfile_load(path, NULL, &key, error, sizeof(error));
+    sshkey_free(key);
+    if (result == SSHKEY_BAD) {
+        set_status(app, true, "%s", error);
+        return;
+    }
+    strlcpy(app->key, path, sizeof(app->key));
+    if (result == SSHKEY_PROTECTED)
+        set_status(app, false, "%s - es gehört oben ins letzte Feld", error);
+    else
+        set_status(app, false, "Der Schlüssel hat kein Passwort - das letzte Feld bleibt leer");
+    app->focus = !app->field_len[F_HOST] ? F_HOST : !app->field_len[F_USER] ? F_USER : F_PASSWORD;
+}
+
+static void action_use_key(app_t *app)
+{
+    char *paths = NULL, path[FS_PATH_MAX];
+    if (app->pane[LOCAL].marked > 1)
+        set_status(app, true, "Bitte nur eine Datei markieren");
+    else
+        paths = chosen(app, LOCAL, app->folder, '\n');
+    const char *p = paths;
+    if (paths && fs_next_path(&p, path))
+        use_key(app, path);
+    kfree(paths);
+}
+
+static void create_key(app_t *app)
+{
+    char error[200], path[FS_PATH_MAX];
+    if (!keyfile_create(app->folder, app->input, path, error, sizeof(error))) {
+        set_status(app, true, "Der Schlüssel ließ sich nicht anlegen: %s", error);
+        return;
+    }
+    strlcpy(app->key, path, sizeof(app->key));
+    /* Links steht der öffentliche Teil bereit: Den braucht man jetzt. */
+    refresh_local(app);
+    ksnprintf(error, sizeof(error), "%s.pub", fs_base_name(path));
+    for (int row = 0; row < rows(app, LOCAL); row++) {
+        const listed_t *f = local_entry(app, row);
+        if (f && strcmp(f->name, error) == 0)
+            mark_only(app, LOCAL, row);
+    }
+    app->focus = FOCUS_LOCAL;
+    if (storage_available())
+        set_status(app, false, "Angelegt. Den Inhalt von %s beim Server hinterlegen - Enter öffnet ihn",
+                   error);
+    else
+        set_status(app, true, "Angelegt, aber ohne Datenträger: Beim Ausschalten ist der Schlüssel weg");
+}
+
+static void ask_key_password(app_t *app, prompt_t prompt)
+{
+    app->prompt = prompt;
+    memset(app->input, 0, sizeof(app->input));
+    app->input_len = 0;
+}
+
+static void key_prompt_key(app_t *app, int key, int mods)
+{
+    if (key != 27 && key != '\n') {
+        textline_key(app->input, &app->input_len, sizeof(app->input), key, mods, LINE_SECRET);
+        return;
+    }
+    if (key == '\n' && app->prompt == PROMPT_KEY && app->input_len > 0) {
+        memcpy(app->first_input, app->input, sizeof(app->first_input));
+        ask_key_password(app, PROMPT_KEY_AGAIN);
+        return;
+    }
+    if (key == '\n' && app->prompt == PROMPT_KEY_AGAIN && strcmp(app->input, app->first_input) != 0)
+        set_status(app, true, "Das war nicht zweimal dasselbe - es wurde nichts angelegt");
+    else if (key == '\n')
+        create_key(app);
+    memset(app->first_input, 0, sizeof(app->first_input));
+    ask_key_password(app, PROMPT_NONE);
 }
 
 /* Etwas schwebt über dem Fenster (EV_DRAG) oder ist wieder weg. */
@@ -976,6 +1373,8 @@ static void drag_over(app_t *app, const event_t *ev)
     else if (to.action == DROP_DOWNLOAD)
         ksnprintf(text, sizeof(text), "Holen nach: %s",
                   *to.folder ? fs_base_name(to.folder) : "Eigene Dateien");
+    else
+        strlcpy(text, "Als Schlüssel verwenden", sizeof(text));
     window_answer_drag(app->window, to.action == DROP_NONE ? NULL : text);
 }
 
@@ -993,6 +1392,11 @@ static void drop(app_t *app, const event_t *ev)
         start_exchange(app, true, d->paths, "", to.folder);
     } else if (to.action == DROP_DOWNLOAD) {
         drag_deliver(d, to.folder);     /* auch an sich selbst */
+    } else if (to.action == DROP_KEY) {
+        const char *p = d->paths;
+        char path[FS_PATH_MAX];
+        if (fs_next_path(&p, path))
+            use_key(app, path);
     }
     drag_release(d);
 }
@@ -1000,25 +1404,15 @@ static void drop(app_t *app, const event_t *ev)
 /* Etwas aus diesem Fenster wurde losgelassen, und nur es selbst kann es ans Ziel bringen. */
 static void deliver(app_t *app)
 {
-    char path[FS_PATH_MAX];
     drag_t *d = window_take_delivery(app->window);
-    const char *paths = d ? d->paths : "";
-    if (!d || !fs_next_path(&paths, path)) {
-        drag_release(d);
+    if (!d)
         return;
-    }
-    if (d->to_trash) {
-        int err = fs_trash(path);
-        if (err == FS_OK)
-            set_status(app, false, "%s liegt im Papierkorb", fs_base_name(path));
-        else
-            set_status(app, true, "%s ließ sich nicht löschen: %s", fs_base_name(path),
-                       fs_error_text(err));
-    } else if (app->busy || app->prompt != PROMPT_NONE) {
+    if (d->to_trash)
+        trash_paths(app, d->paths);
+    else if (app->busy || app->prompt != PROMPT_NONE)
         set_status(app, true, "Erst muss der laufende Auftrag fertig sein");
-    } else if (need_connection(app)) {
+    else if (need_connection(app))
         start_exchange(app, false, d->paths, d->folder, app->cwd);
-    }
     drag_release(d);
 }
 
@@ -1042,6 +1436,21 @@ static void button_pressed(app_t *app, int button)
         }
         break;
     }
+}
+
+/* Mit Umschalt wächst die Markierung bis dorthin, mit Strg bleibt sie, wie sie ist. */
+static void move_cursor(app_t *app, which_t which, int to, int mods)
+{
+    pane_t *p = pane_of(app, which);
+    const int count = rows(app, which);
+    to = to >= count ? count - 1 : to;
+    to = to < 0 ? 0 : to;
+    if (mods & MOD_SHIFT)
+        mark_to(app, which, to);
+    else if (mods & MOD_CTRL)
+        p->cursor = p->anchor = to;
+    else
+        mark_only(app, which, to);
 }
 
 static void key_pressed(app_t *app, int key, int mods)
@@ -1072,6 +1481,10 @@ static void key_pressed(app_t *app, int key, int mods)
         }
         return;
     }
+    if (app->prompt == PROMPT_KEY || app->prompt == PROMPT_KEY_AGAIN) {
+        key_prompt_key(app, key, mods);
+        return;
+    }
     if (key == 27 && can_cancel(app))
         app->cancel = true;
     if (app->busy)
@@ -1095,34 +1508,41 @@ static void key_pressed(app_t *app, int key, int mods)
         return;
     }
 
-    bool local = app->focus == FOCUS_LOCAL;
-    int *selected = local ? &app->local_selected : &app->remote_selected;
-    int count = local ? local_rows(app) : remote_rows(app);
+    const which_t which = app->focus == FOCUS_LOCAL ? LOCAL : REMOTE;
+    const int cursor = app->pane[which].cursor;
+    if ((mods & MOD_CTRL) && key < KEY_UP) {
+        for (int i = 0; key == 1 && i < rows(app, which); i++)      /* Strg+A */
+            mark(app, which, i, true);
+        if (key == ' ')
+            mark(app, which, cursor, !is_marked(app, which, cursor));
+        return;
+    }
     switch (key) {
-    case KEY_UP:        (*selected)--; break;
-    case KEY_DOWN:      (*selected)++; break;
-    case KEY_PAGE_UP:   *selected -= ROWS - 1; break;
-    case KEY_PAGE_DOWN: *selected += ROWS - 1; break;
-    case KEY_HOME:      *selected = 0; break;
-    case KEY_END:       *selected = count - 1; break;
+    case KEY_UP:        move_cursor(app, which, cursor - 1, mods); break;
+    case KEY_DOWN:      move_cursor(app, which, cursor + 1, mods); break;
+    case KEY_PAGE_UP:   move_cursor(app, which, cursor - ROWS + 1, mods); break;
+    case KEY_PAGE_DOWN: move_cursor(app, which, cursor + ROWS - 1, mods); break;
+    case KEY_HOME:      move_cursor(app, which, 0, mods); break;
+    case KEY_END:       move_cursor(app, which, rows(app, which) - 1, mods); break;
     case KEY_LEFT:      app->focus = FOCUS_LOCAL; break;
     case KEY_RIGHT:     app->focus = FOCUS_REMOTE; break;
+    case 27:            mark_only(app, which, cursor); break;
     case KEY_DELETE:
-        if (local)
+        if (which == LOCAL)
             action_delete_local(app);
         else
             action_delete_remote(app);
         break;
     case '\b':                          /* eine Ebene höher */
-        if (local && *app->folder) {
-            app->local_selected = 0;
+        if (which == LOCAL && *app->folder) {
+            mark_only(app, LOCAL, 0);
             action_edit(app);
-        } else if (!local && has_parent(app)) {
+        } else if (which == REMOTE && parent_rows(app, REMOTE)) {
             start_job(app, JOB_LIST, "..");
         }
-        return;
+        break;
     case '\n':
-        if (local)
+        if (which == LOCAL)
             action_edit(app);
         else
             action_open_remote(app);
@@ -1130,13 +1550,9 @@ static void key_pressed(app_t *app, int key, int mods)
     default:
         break;
     }
-    if (*selected < 0)
-        *selected = 0;
-    if (*selected >= count)
-        *selected = count ? count - 1 : 0;
 }
 
-static void mouse_pressed(app_t *app, int x, int y)
+static void mouse_pressed(app_t *app, int x, int y, int mods)
 {
     if (app->prompt == PROMPT_WAIT || app->prompt == PROMPT_CONFIRM) {
         if (rect_contains(yes_rect(app), x, y))
@@ -1168,39 +1584,64 @@ static void mouse_pressed(app_t *app, int x, int y)
             return;
         }
     }
+    for (int i = 0; i < KEY_BUTTONS; i++) {
+        if (!key_button_shown(app, i) || !rect_contains(key_rect(app, i), x, y))
+            continue;
+        set_status(app, false, "");
+        if (i == K_USE) {
+            action_use_key(app);
+        } else if (i == K_NEW) {
+            ask_key_password(app, PROMPT_KEY);
+        } else {
+            app->key[0] = '\0';
+            app->focus = F_PASSWORD;
+        }
+        return;
+    }
 
-    /* Klick in eine Liste: auswählen; zwei Klicks kurz hintereinander öffnen */
-    if (y < LIST_Y || y >= LIST_Y + LIST_H)
+    /* Klick in eine Liste: markieren; zwei Klicks kurz hintereinander öffnen */
+    const which_t which = x < RIGHT_X ? LOCAL : REMOTE;
+    if (!rect_contains(pane_rect(app, which), x, y) || y < LIST_Y || y >= LIST_Y + LIST_H)
         return;
-    int pane = x >= LEFT_X && x < LEFT_X + PANE_W ? FOCUS_LOCAL
-             : x >= RIGHT_X && x < RIGHT_X + PANE_W ? FOCUS_REMOTE : -1;
-    if (pane < 0)
+    pane_t *p = pane_of(app, which);
+    const int row = p->top + (y - LIST_Y) / ROW_H;
+    const bool ctrl = mods & MOD_CTRL, extend = mods & MOD_SHIFT;
+    app->focus = FOCUS(which);
+    if (row >= rows(app, which)) {
+        if (!ctrl && !extend)
+            mark_none(app, which);
         return;
-    int row = (y - LIST_Y) / ROW_H;
-    int index = (pane == FOCUS_LOCAL ? app->local_top : app->remote_top) + row;
-    int count = pane == FOCUS_LOCAL ? local_rows(app) : remote_rows(app);
-    app->focus = pane;
-    if (index >= count)
-        return;
-    if (pane == FOCUS_LOCAL)
-        app->local_selected = index;
-    else
-        app->remote_selected = index;
+    }
+    const bool was = is_marked(app, which, row);
+    app->then = THEN_NOTHING;
+    if (extend) {
+        mark_to(app, which, row);
+    } else if (was) {
+        /* Erst das Loslassen entscheidet: Vielleicht wird alles Markierte gezogen. */
+        app->then = ctrl ? THEN_UNMARK : p->marked > 1 ? THEN_ONLY_THIS : THEN_NOTHING;
+        p->cursor = p->anchor = row;
+    } else if (ctrl) {
+        mark(app, which, row, true);
+        p->cursor = p->anchor = row;
+    } else {
+        mark_only(app, which, row);
+    }
 
     uint64_t now = time_ms();
-    bool twice = app->last_click_pane == pane && app->last_click_row == index &&
+    bool twice = app->last_click_pane == FOCUS(which) && app->last_click_row == row && !ctrl &&
+                 !extend && p->marked <= 1 &&
                  now - app->last_click < (uint64_t)setting(SET_DOUBLE_CLICK);
-    app->last_click = twice ? 0 : now;
-    app->last_click_pane = pane;
-    app->last_click_row = index;
+    app->last_click = twice || ctrl || extend ? 0 : now;
+    app->last_click_pane = FOCUS(which);
+    app->last_click_row = row;
     if (twice) {
-        if (pane == FOCUS_LOCAL)
+        if (which == LOCAL)
             action_edit(app);
         else
             action_open_remote(app);
         return;
     }
-    app->press_pane = pane;             /* der Anfang vom Ziehen? */
+    app->press = p;                     /* der Anfang vom Ziehen? */
     app->press_x = x;
     app->press_y = y;
 }
@@ -1210,7 +1651,7 @@ static void load_settings(app_t *app)
 {
     char *text;
     size_t size;
-    if (!storage_load(STORAGE_SETTINGS, SETTINGS, 512, &text, &size))
+    if (!storage_load(STORAGE_SETTINGS, SETTINGS, SETTINGS_MAX, &text, &size))
         return;
     const char *p = text;
     for (int i = 0; i < F_PASSWORD; i++) {
@@ -1227,6 +1668,12 @@ static void load_settings(app_t *app)
         if (*p == '\n')
             p++;
     }
+    size_t n = 0;
+    while (p[n] && p[n] != '\n' && n + 1 < sizeof(app->key))
+        n++;
+    strlcpy(app->key, p, n + 1);
+    if (!fs_find(app->key))             /* die Datei gibt es nicht mehr */
+        app->key[0] = '\0';
     kfree(text);
     if (app->field_len[F_HOST] && app->field_len[F_USER])
         app->focus = F_PASSWORD;
@@ -1240,11 +1687,15 @@ void transfer_app(void *arg)
         app->width = START_WIDTH;
         app->height = START_HEIGHT;
         app->local = kmalloc(FS_MAX_FILES * sizeof(listed_t));
-        app->window = app->local ? window_create("Dateien übertragen", WIDTH, HEIGHT) : NULL;
+        app->pane[LOCAL].marks = kzalloc(FS_MAX_FILES);
+        if (app->local && app->pane[LOCAL].marks)
+            app->window = window_create("Dateien übertragen", WIDTH, HEIGHT);
     }
     if (!app || !app->window) {
-        if (app)
+        if (app) {
             kfree(app->local);
+            kfree(app->pane[LOCAL].marks);
+        }
         kfree(app);
         return;
     }
@@ -1272,11 +1723,11 @@ void transfer_app(void *arg)
         if (ev.type == EV_KEY)
             key_pressed(app, ev.key, ev.mods);
         else if (ev.type == EV_MOUSE_DOWN)
-            mouse_pressed(app, ev.x, ev.y);
+            mouse_pressed(app, ev.x, ev.y, ev.mods);
         else if (ev.type == EV_MOUSE_MOVE)
             drag_move(app, ev.x, ev.y);
         else if (ev.type == EV_MOUSE_UP)
-            app->press_pane = 0;
+            released(app);
         else if (ev.type == EV_DRAG || ev.type == EV_DRAG_LEAVE)
             drag_over(app, &ev);
         else if (ev.type == EV_DROP)
@@ -1293,8 +1744,13 @@ void transfer_app(void *arg)
         task_sleep(100);
     sftp_close(app->sftp);
     memset(app->field[F_PASSWORD], 0, sizeof(app->field[F_PASSWORD]));
+    memset(app->input, 0, sizeof(app->input));
+    memset(app->first_input, 0, sizeof(app->first_input));
     kfree(app->incoming);
     kfree(app->remote);
     kfree(app->local);
+    kfree(app->names);
+    kfree(app->pane[LOCAL].marks);
+    kfree(app->pane[REMOTE].marks);
     kfree(app);
 }

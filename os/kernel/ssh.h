@@ -1,7 +1,7 @@
 /*
  * SSH-Client (Protokoll 2): eine verschlüsselte, geprüfte Verbindung zu einem
- * Server, Anmeldung mit Benutzername und Passwort, darauf ein Kanal für einen
- * Dienst wie SFTP.
+ * Server, Anmeldung mit Benutzername und Passwort oder Schlüssel, darauf ein
+ * Kanal für einen Dienst wie SFTP.
  *
  * Unterstützt wird, was aktuelle Server anbieten:
  *   Schlüsselaustausch  curve25519-sha256, ecdh-sha2-nistp256
@@ -14,6 +14,8 @@
  * ihn sich, wenn der Benutzer zustimmt. Ändert er sich später, wird gewarnt.
  */
 #pragma once
+
+#include "sshkey.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -33,6 +35,7 @@ typedef struct {
     uint16_t port;                      /* 0: Standard (22) */
     const char *user;
     const char *password;
+    const ssh_key_t *key;               /* damit anmelden statt mit dem Passwort; oder NULL */
     ssh_trust_t trust;
     void *trust_ctx;
 } ssh_options_t;

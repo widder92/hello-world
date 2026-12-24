@@ -885,13 +885,13 @@ static void test_interruptions(void)
 static char meaning[500];
 static void (*meanwhile)(void);         /* passiert auf dem Server nach der Rückfrage */
 
-/* 1: alles weg, 0: nicht alles, -1: ging gar nicht (refusal) */
-static int delete(sftp_t *s, const char *path, tree_t *seen)
+/* names wie bei tree_plan_delete(). 1: alles weg, 0: nicht alles, -1: ging gar nicht (refusal) */
+static int delete_all(sftp_t *s, const char *names, const char *there, tree_t *seen)
 {
     tree_t t;
     int result = -1;
     *note = *refusal = *question = *meaning = '\0';
-    if (tree_plan_delete(&t, s, path, watch, NULL, refusal, sizeof(refusal))) {
+    if (tree_plan_delete(&t, s, names, there, watch, NULL, refusal, sizeof(refusal))) {
         tree_delete_question(&t, question, sizeof(question), meaning, sizeof(meaning));
         if (meanwhile)
             meanwhile();
@@ -911,6 +911,14 @@ static int delete(sftp_t *s, const char *path, tree_t *seen)
             CHECK(!handles[i].open);
     }
     return result;
+}
+static int delete(sftp_t *s, const char *path, tree_t *seen)
+{
+    char there[1200], name[300];
+    const char *slash = strrchr(path, '/');
+    snprintf(there, sizeof(there), "%.*s", slash == path ? 1 : (int)(slash - path), path);
+    snprintf(name, sizeof(name), "%s/", slash + 1);
+    return delete_all(s, name, there, seen);
 }
 
 /* Alles auf dem Server, was nicht in diesem Ordner liegt und nicht er selbst ist */
@@ -1006,6 +1014,28 @@ static void test_delete(void)
     SAYS(meaning, "1 Ordner darin ist damit endgültig weg (0 Bytes).");
     CHECK(delete(s, "/web/gibtsnicht", NULL) == -1);
     SAYS(refusal, "gibtsnicht: Gibt es auf dem Server nicht");
+
+    /* Mehreres auf einmal; was es nicht mehr gibt, hält den Rest nicht auf. */
+    crowded_folder();
+    server_file("/web/zwei\nzeilen", "x");
+    server_file("/web/zwei", "bleibt");
+    server_file("/web/zeilen", "bleibt");
+    server_link("/web/zeiger", "/web/seite");
+    CHECK(delete_all(s, "weg/zwei\nzeilen/zeiger/", "/web", &t) == 1 && t.roots == 3 && t.count == 16);
+    SAYS(question, "weg und 2 weitere Einträge auf dem Server löschen?");
+    SAYS(meaning, "Endgültig weg: 13 Dateien und 3 Ordner."
+                  " Die Ziele von Verknüpfungen bleiben.");
+    SAYS(note, "3 Einträge auf dem Server gelöscht, zusammen 13 Dateien und 3 Ordner");
+    CHECK(!raw_node("/web/weg") && !raw_node("/web/zwei\nzeilen") && !raw_node("/web/zeiger"));
+    CHECK(server_is("/web/zwei", "bleibt") && server_is("/web/zeilen", "bleibt") &&
+          server_is("/web/seite/index.html", "<h1>Start</h1>"));
+    CHECK(delete_all(s, "zwei/fehlt/zeilen/", "/web", &t) == 1 && t.roots == 2 && t.left_out == 1);
+    SAYS(question, "zwei und 1 weiteren Eintrag auf dem Server löschen?");
+    CHECK(strstr(meaning, "Damit sind 2 Dateien endgültig weg (12 Bytes). Nicht ganz zu sehen - fehlt: "));
+    rest = outside("/nichts");
+    CHECK(delete_all(s, "", "/web", NULL) == -1 && delete_all(s, "../", "/web/seite", NULL) == -1 &&
+          delete_all(s, "./", "/web/seite", NULL) == -1 && delete_all(s, "///", "/web/seite", NULL) == -1);
+    CHECK(outside("/nichts") == rest);
 
     /* Verboten: Der Rest geht weg, die Ordner darüber bleiben stehen. */
     crowded_folder();

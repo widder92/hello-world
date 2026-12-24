@@ -12,6 +12,7 @@
 #include "http.h"
 #include "input.h"
 #include "listing.h"
+#include "keyfile.h"
 #include "memory.h"
 #include "net.h"
 #include "settings.h"
@@ -34,6 +35,7 @@ typedef struct {
     char history[HISTORY_MAX][LINE_MAX];
     int history_count;
     char folder[FS_PATH_MAX];           /* aktueller Ordner; "" ist die oberste Ebene */
+    bool for_claude;                    /* was der Befehl ausgibt, liest Claude */
 } shell_t;
 
 /* --- Zeileneingabe ---------------------------------------------------------- */
@@ -1103,7 +1105,10 @@ static void sftp_delete(sftp_t *s, const char *cwd, char *path, size_t path_size
         kprintf("In diesem Ordner bist du gerade - geh erst mit cd heraus.\n");
         return;
     }
-    if (!tree_plan_delete(&t, s, path, sftp_watch, &view, text, sizeof(text))) {
+    char folder[1024], name[260];
+    sftp_join(path, "..", folder, sizeof(folder));
+    ksnprintf(name, sizeof(name), "%s/", base_name(path));
+    if (!tree_plan_delete(&t, s, name, folder, sftp_watch, &view, text, sizeof(text))) {
         kprintf("Fehler: %s\n", text);
         tree_free(&t);
         return;
@@ -1228,9 +1233,66 @@ static void sftp_command(shell_t *sh, sftp_t *s, char *cwd, size_t cwd_size, cha
     }
 }
 
+/* Lädt den Schlüssel und fragt nach seinem Passwort, wenn er eines hat. */
+static ssh_key_t *load_key(const shell_t *sh, const char *name)
+{
+    char path[FS_PATH_MAX], password[128] = "", error[200];
+    ssh_key_t *key = NULL;
+    if (!path_from(sh, name, path))
+        return NULL;
+    sshkey_result_t result = keyfile_load(path, NULL, &key, error, sizeof(error));
+    if (result == SSHKEY_PROTECTED) {
+        kprintf("Passwort des Schlüssels %s (wird nicht angezeigt): ", fs_base_name(path));
+        if (!read_secret(password, sizeof(password)))
+            return NULL;
+        result = keyfile_load(path, password, &key, error, sizeof(error));
+        memset(password, 0, sizeof(password));
+    }
+    if (result != SSHKEY_OK)
+        kprintf("Fehler: %s\n", error);
+    return key;
+}
+
+static void cmd_key(shell_t *sh, char *args)
+{
+    char password[128], again[128], path[FS_PATH_MAX], error[200], *text;
+    size_t size;
+    if (*last_token(&args)) {
+        kprintf("Aufruf: schluessel\n"
+                "Legt im aktuellen Ordner einen neuen Schlüssel an, mit dem du dich ohne\n"
+                "Passwort bei einem Server anmelden kannst.\n");
+        return;
+    }
+    kprintf("Passwort, das den neuen Schlüssel schützt (wird nicht angezeigt; leer: keins): ");
+    if (!read_secret(password, sizeof(password)))
+        return;
+    bool same = true;
+    if (*password) {
+        kprintf("Noch einmal: ");
+        same = read_secret(again, sizeof(again)) && strcmp(password, again) == 0;
+        memset(again, 0, sizeof(again));
+    }
+    if (!same)
+        kprintf("Das war nicht zweimal dasselbe - es wurde nichts angelegt.\n");
+    else if (!keyfile_create(sh->folder, password, path, error, sizeof(error)))
+        kprintf("Fehler: %s\n", error);
+    else {
+        kprintf("Angelegt: %s (geheim - nicht weitergeben)\n"
+                "Der Server braucht diese Zeile, sie steht auch in %s.pub:\n", path, path);
+        strlcpy(path + strlen(path), ".pub", FS_PATH_MAX - strlen(path));
+        if (fs_read(path, &text, &size) == FS_OK) {
+            console_write(text, size);
+            kfree(text);
+        }
+        if (!storage_available())
+            kprintf("Es gibt keinen Datenträger: Beim Ausschalten ist der Schlüssel weg.\n");
+    }
+    memset(password, 0, sizeof(password));
+}
+
 static void cmd_sftp(shell_t *sh, char *args)
 {
-    char *target = next_token(&args);
+    char *target = next_token(&args), *key_name = last_token(&args);
     char *at = NULL, *colon = NULL;
     for (char *p = target; *p; p++) {
         if (*p == '@')
@@ -1243,9 +1305,10 @@ static void cmd_sftp(shell_t *sh, char *args)
     uint32_t port = 22;
     if (!at || at == target || !at[1] ||
         (colon && (!parse_uint(colon + 1, &port) || port == 0 || port > 65535))) {
-        kprintf("Aufruf: sftp <benutzer>@<server>[:port]\n"
+        kprintf("Aufruf: sftp <benutzer>@<server>[:port] [schlüsseldatei]\n"
                 "Verbindet verschlüsselt mit einem Server, um Dateien zu holen und\n"
-                "abzulegen - etwa die einer Webseite.\n");
+                "abzulegen - etwa die einer Webseite. Mit einer Schlüsseldatei geht es\n"
+                "ohne Passwort; \"schluessel\" legt eine an.\n");
         return;
     }
     *at = '\0';
@@ -1254,19 +1317,25 @@ static void cmd_sftp(shell_t *sh, char *args)
     if (!need_network())
         return;
 
-    char password[128];
-    kprintf("Passwort für %s (wird nicht angezeigt): ", target);
-    if (!read_secret(password, sizeof(password)))
+    char password[128] = "";
+    ssh_key_t *key = *key_name ? load_key(sh, key_name) : NULL;
+    if (*key_name && !key)
         return;
+    if (!key) {
+        kprintf("Passwort für %s (wird nicht angezeigt): ", target);
+        if (!read_secret(password, sizeof(password)))
+            return;
+    }
 
     char error[200];
     ssh_options_t options = {
         .host = at + 1, .port = (uint16_t)port, .user = target,
-        .password = password, .trust = sftp_trust,
+        .password = password, .key = key, .trust = sftp_trust,
     };
     kprintf("Verbinde mit %s ...\n", at + 1);
     sftp_t *s = sftp_connect(&options, error, sizeof(error));
     memset(password, 0, sizeof(password));
+    sshkey_free(key);
     if (!s) {
         kprintf("Fehler: %s\n", error);
         return;
@@ -1428,9 +1497,13 @@ static void cmd_cat(shell_t *sh, char *args)
         file_error(err, name);
         return;
     }
-    console_write(data, size);
-    if (size > 0 && data[size - 1] != '\n')
-        console_putc('\n');
+    if (sh->for_claude && sshkey_is_secret(data, size)) {
+        kprintf("%s ist ein geheimer Schlüssel. Den bekommt Claude nicht zu sehen.\n", name);
+    } else {
+        console_write(data, size);
+        if (size > 0 && data[size - 1] != '\n')
+            console_putc('\n');
+    }
     kfree(data);
 }
 
@@ -1732,6 +1805,7 @@ static const struct command commands[] = {
     { "browse",   "browse [adresse]",    "Webseite im Browser-Fenster öffnen", cmd_browse },
     { "get",      "get <adresse> <datei>", "Datei aus dem Netz laden", cmd_get },
     { "sftp",     "sftp <benutzer>@<server>", "Dateien verschlüsselt mit einem Server austauschen", cmd_sftp },
+    { "schluessel", "schluessel",        "Schlüssel für die Anmeldung ohne Passwort anlegen", cmd_key },
     { "claude",   "claude <frage>",      "Mit dem KI-Assistenten Claude sprechen", cmd_claude },
     { "update",   "update",              "Nach Updates suchen (fragt vor der Installation)", cmd_update },
     { "news",     "news",                "Was ist neu in dieser Version", cmd_news },
@@ -1801,7 +1875,7 @@ shell_risk_t shell_command_risk(const char *line)
     /* Ohne Angaben zeigen diese nur an; mit Angaben ändern sie etwas. */
     static const char *const safe_without_arguments[] = { "net", "keymap", "papierkorb", NULL };
     /* sftp fragt nach Passwort und Befehlen - das geht nur mit einem Menschen. */
-    static const char *const forbidden[] = { "panic", "claude", "sftp", NULL };
+    static const char *const forbidden[] = { "panic", "claude", "sftp", "schluessel", NULL };
 
     char copy[LINE_MAX];
     char *cursor = copy;
@@ -1888,6 +1962,7 @@ size_t shell_run_captured(const char *line, char *out, size_t size)
     if (sh) {
         char copy[LINE_MAX];
         strlcpy(copy, line, sizeof(copy));
+        sh->for_claude = true;
         execute(sh, copy);
         kfree(sh);
     }

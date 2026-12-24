@@ -6,7 +6,7 @@ bedient (Symbole, Startmenü, Dateimanager mit Ordnern, Papierkorb,
 Einstellungen),
 Netzwerk, einem eigenen Browser (mit eigener JavaScript-Maschine), Texteditor,
 verschlüsselter Dateiübertragung (SFTP), signierten Updates und eingebautem
-Claude. Kein Linux, kein GRUB, keine fremde Bibliothek: rund 81 000 Zeilen C
+Claude. Kein Linux, kein GRUB, keine fremde Bibliothek: rund 83 000 Zeilen C
 und etwas Assembler.
 
 ![Der Desktop mit eigenem Hintergrundbild, dem Programm „Dateien" und der Bildanzeige](docs/screenshot.png)
@@ -51,8 +51,8 @@ und etwas Assembler.
 - **Neben Windows**: vom USB-Stick – oder fest eingerichtet in einer eigenen
   Partition der internen Platte (NVMe, SATA), mit Eintrag im Startmenü des PCs
 - **Dateien und ganze Ordner mit einem Server austauschen** über SFTP –
-  verschlüsselt, mit Prüfung des Serverschlüssels; als Fenster mit zwei Spalten
-  oder im Terminal
+  verschlüsselt, mit Prüfung des Serverschlüssels, Anmeldung mit Passwort oder
+  Schlüsseldatei; als Fenster mit zwei Spalten oder im Terminal
 - **Eingabegeräte**: USB-Tastaturen und -Mäuse (xHCI, auch An- und Abstecken
   im Betrieb) sowie PS/2, wie es viele Notebook-Tastaturen intern noch nutzen;
   deutsche und US-Tastaturbelegung
@@ -310,7 +310,8 @@ Fassungen und zeigen noch deren Fensterrahmen.)
 | `web <adresse>` | holt eine Webseite und zeigt sie als Text |
 | `browse [adresse]` | öffnet eine Webseite im Browser-Fenster (siehe [Browser](#browser)) |
 | `get <adresse> <datei>` | lädt eine Datei aus dem Netz zu den eigenen Dateien |
-| `sftp <benutzer>@<server>` | Dateien verschlüsselt mit einem Server austauschen (siehe [unten](#webseite-bearbeiten-editor-und-dateiübertragung)) |
+| `sftp <benutzer>@<server> [schlüsseldatei]` | Dateien verschlüsselt mit einem Server austauschen (siehe [unten](#webseite-bearbeiten-editor-und-dateiübertragung)) |
+| `schluessel` | legt einen Schlüssel für die Anmeldung ohne Passwort an (siehe [unten](#anmelden-mit-einer-schlüsseldatei)) |
 | `update` | sucht jetzt nach einem Update und fragt, ob es installiert werden soll |
 | `news` | zeigt, was in der laufenden Version neu ist |
 | `claude <frage>` | mit Claude sprechen (siehe [Claude](#claude)) |
@@ -950,7 +951,8 @@ Der Weg einer Änderung an einer Webseite: Datei vom Server holen, im Editor
 Startmenü → „Dateien übertragen" oder F7. Oben Server, Benutzer und Passwort
 eintragen (den Port nur, wenn dein Anbieter einen anderen als 22 nennt), dann
 „Verbinden". Die Zugangsdaten für **SFTP** stehen bei deinem Webhoster meist
-unter „SSH-Zugang" oder „SFTP".
+unter „SSH-Zugang" oder „SFTP". Statt mit dem Passwort geht es auch mit einer
+[Schlüsseldatei](#anmelden-mit-einer-schlüsseldatei).
 
 - **Fingerabdruck:** Beim ersten Verbinden zeigt HelloOS den Fingerabdruck
   des Serverschlüssels (`SHA256:…`). Vergleiche ihn mit der Angabe deines
@@ -962,6 +964,10 @@ unter „SSH-Zugang" oder „SFTP".
   einen Ordner oder die Datei im Editor. Hochladen, Herunterladen, Löschen und
   neue Ordner gehen über die Knöpfe. Bevor etwas überschrieben oder gelöscht
   wird, fragt HelloOS nach; eigene Dateien kommen in den Papierkorb.
+- **Mehreres auf einmal:** In beiden Listen markierst du wie in „Dateien": Strg
+  und Klick nimmt einen Eintrag dazu oder wieder weg, Umschalt und Klick (oder
+  Umschalt und Pfeiltasten) alles bis dorthin, Strg+A alles. Hochladen,
+  Herunterladen, Löschen und Ziehen gelten dann für alles Markierte zusammen.
 - **Ganze Ordner:** „Hochladen" und „Herunterladen" nehmen auch einen Ordner,
   mit allem darin. Gibt es ihn am Ziel schon, kommt der Inhalt dazu; gelöscht
   wird dort nichts. Sind einzelne Dateien schon da, fragt HelloOS einmal für
@@ -969,7 +975,7 @@ unter „SSH-Zugang" oder „SFTP".
   Unten steht, die wievielte Datei gerade unterwegs ist.
 - **Ziehen:** von links nach rechts lädt hoch, von rechts nach links holt –
   auch gleich in einen Ordner, der auf der anderen Seite zu sehen ist. Aus einem
-  Fenster „Dateien" ziehst du mehrere Dateien und Ordner auf einmal herüber.
+  Fenster „Dateien" lässt sich ebenso herüberziehen und dorthin zurück.
 - **Löschen auf dem Server:** Einen Ordner löschst du mit allem darin. HelloOS
   zählt vorher nach und fragt: „Ordner alt auf dem Server löschen? 29 Dateien und
   2 Ordner darin sind damit endgültig weg." Einen Papierkorb gibt es dort nicht.
@@ -985,7 +991,7 @@ unter „SSH-Zugang" oder „SFTP".
   noch einmal übertragen.
 - **Passwort:** Es wird nur für die Anmeldung benutzt und nirgends
   gespeichert. Server, Port und Benutzer der letzten Verbindung merkt sich
-  HelloOS (Ordner `HELLOOS` auf dem Stick).
+  HelloOS (Ordner `HELLOOS` auf dem Stick), dazu den Namen der Schlüsseldatei.
 - Im Terminal geht dasselbe mit `sftp benutzer@server` und den Befehlen
   `ls`, `cd`, `get`, `put`, `rm`, `mkdir`, `mv` (`hilfe` zeigt alle); `lls`
   und `lcd` zeigen und wechseln den eigenen Ordner. `get` und `put` nehmen auch
@@ -993,7 +999,44 @@ unter „SSH-Zugang" oder „SFTP".
   bricht ab. Eine einzelne Datei, die du nennst, wird hier ohne Rückfrage ersetzt
   oder gelöscht.
 
-Was unterstützt wird: SFTP über SSH 2 mit den Verfahren aktueller Server
+#### Anmelden mit einer Schlüsseldatei
+
+Ein Schlüssel besteht aus zwei Dateien. Die **geheime** (etwa `id_ed25519`)
+bleibt bei dir, die **öffentliche** (`id_ed25519.pub`, eine Zeile Text) bekommt
+der Server. Zum Anmelden unterschreibt HelloOS etwas mit der geheimen Datei; sie
+selbst verlässt den Rechner dabei nie.
+
+![Dateiübertragung: rechts steht, mit welchem Schlüssel die Anmeldung läuft; links sind seine beiden Dateien frisch angelegt](docs/screenshot-schluessel.png)
+
+- **Vorhandenen Schlüssel benutzen:** Datei auf den Stick kopieren (Ordner
+  `DATEIEN`), in „Dateien übertragen" links markieren und rechts „Als Schlüssel
+  verwenden" – oder sie von links nach rechts ziehen, solange noch keine
+  Verbindung besteht. Hat der Schlüssel ein Passwort, gehört es oben ins letzte
+  Feld.
+- **Neuen Schlüssel anlegen:** rechts „Neuer Schlüssel …", dann zweimal ein
+  Passwort dafür (oder keines). HelloOS legt beide Dateien in den Ordner, der
+  links offen ist. Den Inhalt der `.pub`-Datei – Enter öffnet sie im Editor –
+  hinterlegst du bei deinem Anbieter, meist unter „SSH-Schlüssel", oder auf dem
+  Server in `~/.ssh/authorized_keys`.
+- **Zurück zum Passwort:** rechts „Mit Passwort anmelden".
+- **Im Terminal:** `sftp benutzer@server id_ed25519` meldet sich mit dem Schlüssel
+  an, `schluessel` legt im aktuellen Ordner einen neuen an.
+
+Gelesen werden Ed25519, ECDSA (P-256 und P-384) und RSA (2048 bis 4096 Bit) im
+Format von OpenSSH, mit oder ohne Passwort, dazu ungeschützte PEM-Dateien
+(`BEGIN RSA PRIVATE KEY`, `BEGIN EC PRIVATE KEY`, `BEGIN PRIVATE KEY`). Schlüssel
+von PuTTY (`.ppk`) musst du erst umwandeln: in PuTTYgen „Conversions → Export
+OpenSSH key". Eine PEM-Datei mit Passwort wandelt `ssh-keygen -p -f datei` um.
+
+**Gib einem Schlüssel ein Passwort.** Ohne Passwort kann sich jeder, der den Stick
+in die Hand bekommt, damit bei deinem Server anmelden. Am besten legst du neue
+Schlüssel auf einem Rechner an, dessen Prozessor einen Zufallsgenerator hat
+(RDRAND – bei Intel seit 2012, bei AMD seit 2015); sonst kommt der Zufall nur aus
+den Zeitpunkten von Tasten und Netzwerkpaketen.
+
+#### Was geht und was nicht
+
+Unterstützt wird SFTP über SSH 2 mit den Verfahren aktueller Server
 (Schlüsselaustausch curve25519 oder ECDH P-256; Serverschlüssel Ed25519, ECDSA
 oder RSA ab 2048 Bit; Verschlüsselung ChaCha20-Poly1305 oder AES-CTR).
 
@@ -1001,7 +1044,8 @@ Was **nicht** geht:
 
 - **kein FTP und kein FTPS** – nur SFTP. Bietet dein Hoster ausschließlich FTP
   an, kann HelloOS dort nichts übertragen.
-- **Anmeldung nur mit Passwort**, nicht mit Schlüsseldatei.
+- Server, die **Schlüssel und Passwort zusammen** verlangen (oder einen Code vom
+  Handy), lehnt HelloOS mit einer Meldung ab.
 - Je Datei gehen bis 32 MB, und HelloOS selbst fasst höchstens 1024 Dateien und
   Ordner – passt ein Ordner vom Server nicht mehr hinein, sagt es das vorher.
 - Beim Holen bleibt aus, was HelloOS nicht speichern kann: Namen mit Zeichen wie
@@ -1157,7 +1201,7 @@ Claude arbeitet mit denselben Befehlen wie du im Terminal, in drei Stufen:
 | --- | --- |
 | ohne Rückfrage | nur Anzeigen: `info`, `mem`, `uptime`, `date`, `ps`, `ls`, `cd`, `cat`, `sha256`, `disk`, `news`, `history`, `net`, `keymap` und `papierkorb` ohne Angaben, außerdem `echo` und `start` |
 | erst nach deiner Zustimmung | alles, was etwas verändert oder ins Netz geht: `write`, `append`, `mkdir`, `cp`, `mv`, `ren`, `rm`, `papierkorb` mit Angaben, `edit`, `kill`, `spawn`, `web`, `browse`, `get`, `ping`, `dns`, `update`, `reboot`, `shutdown`, … |
-| nie | `panic`, `claude` selbst und `sftp` – Verbindungen zu deinem Server baust nur du auf |
+| nie | `panic`, `claude` selbst, `sftp` und `schluessel` – Verbindungen zu deinem Server baust nur du auf. Auch eine geheime Schlüsseldatei zeigt `cat` ihm nicht |
 
 Vor einer Rückfrage steht der vollständige Befehl im Verlauf; im Fenster
 bestätigst du mit „Erlauben" oder J, im Terminal mit j. Dass auch reine
@@ -1340,7 +1384,7 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `kernel/settings.c`, `kernel/settings_app.c`, `kernel/background.c` | Einstellungen merken und anwenden, das Fenster dazu, Farbverläufe und Bild für den Hintergrund |
 | `kernel/e1000.c`, `kernel/igc.c` | Treiber für Intel-Netzwerkkarten: e1000-Familie; I225/I226 und Verwandte |
 | `kernel/net.c`, `kernel/tcp.c` | ARP, IPv4, ICMP, UDP, DHCP, DNS; TCP |
-| `kernel/crypto_*.c` | SHA-2, HMAC/HKDF, ChaCha20-Poly1305, AES-CTR, X25519, Ed25519, RSA, ECDSA, ECDH |
+| `kernel/crypto_*.c` | SHA-2, HMAC/HKDF, ChaCha20-Poly1305, AES-CTR, X25519, Ed25519, RSA, ECDSA, ECDH, bcrypt |
 | `kernel/x509.c`, `kernel/tls_roots.*` | Zertifikate lesen und prüfen, eingebaute Wurzelzertifikate |
 | `kernel/tls.c`, `kernel/http.c`, `kernel/url.c` | TLS 1.3, HTTP-Client, Web-Adressen |
 | `kernel/layout.c` | der Seitenaufbau mit Kastenmodell: aus dem Abbild der Seite und ihren Stylesheets werden Kästen, Zeilen, Bilder und Felder mit ihrer Lage; auf Wunsch hält er fest, wo jedes Element steht (für Skripte) |
@@ -1351,6 +1395,7 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `kernel/dom_js.c`, `kernel/domlib.js`, `kernel/script.h` | Skripte einer Seite: Verbindung von Abbild und JavaScript-Maschine; `window`, `document` und die Elemente, zum großen Teil selbst in JavaScript geschrieben |
 | `kernel/image*.c`, `kernel/inflate.c` | Bilder entschlüsseln (PNG, JPEG, GIF) und verkleinern |
 | `kernel/ssh.c`, `kernel/sftp.c`, `kernel/sftp_tree.c` | SSH-Client, Dateiübertragung per SFTP, ganze Ordner übertragen |
+| `kernel/sshkey.c`, `kernel/keyfile.c` | Schlüsseldateien für die SSH-Anmeldung lesen, benutzen und erzeugen |
 | `kernel/json.c` | JSON lesen und schreiben |
 | `kernel/claude.c`, `kernel/claude_app.c` | Anbindung an die Claude-API, Chatfenster |
 | `kernel/update.c` | Selbstaktualisierung |
@@ -1378,6 +1423,7 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `tests/textedit_test.c` | Textfeld und Zwischenablage prüfen: Markieren, Einfügen, Suchen, Ersetzen, Maus; zufällige Eingaben, bei denen Rückgängig jede frühere Fassung wiederbringen muss und die Farben immer zum Text passen, auch bei knappem Speicher |
 | `tests/highlight_test.c` | farbige Hervorhebung prüfen: Beispiele jeder Sprache, dazu Unsinn und Halbfertiges |
 | `tests/tree_test.c` | ganze Ordner über SFTP übertragen und löschen, gegen einen Server im Arbeitsspeicher: an jeder Stelle abgebrochen, Verbindung verloren, Speicher oder Datenträger voll – nie darf eine halbe Datei als fertig gelten oder beim Löschen etwas außerhalb des Ordners verschwinden |
+| `tests/sshkey_test.py` | Schlüsseldateien aller Arten und Formate, erzeugt mit `cryptography` und `ssh-keygen`: lesen, unterschreiben, Unterschrift gegenprüfen; dazu zufällig beschädigte Dateien und eigene Schlüssel, die `ssh-keygen` lesen muss |
 | `tests/block_test.c` | Schreibsperre für interne Platten prüfen |
 | `tests/heap_test.c` | Kernel-Heap prüfen: zufälliges Anfordern und Freigeben, Verkettungen, voller Speicher |
 | `tests/js_test.c`, `tests/js/*.js`, `tests/js_oracle.js` | JavaScript-Maschine prüfen (auch mit ständiger Speicherbereinigung und mit verstümmelten Skripten); die Erwartungen prüft Node.js gegen, wenn es installiert ist |
@@ -1400,7 +1446,7 @@ aber nicht gegen Seitenkanäle gehärtet, und der Zufallsgenerator ist einfach
 gehalten. Naheliegende nächste Schritte:
 
 - Claudes Antworten Wort für Wort anzeigen (Streaming), Gespräche speichern
-- in der Dateiübertragung: Anmeldung mit Schlüsseldatei, mehreres auf dem Server auf einmal markieren
+- in der Dateiübertragung: Zugänge mehrerer Server speichern, Dateirechte anzeigen und ändern
 - im Browser Text auf der Seite markieren
 - weitere Netzwerkkarten (Realtek), WLAN
 - User-Modus (Ring 3) mit Systemaufrufen und getrennten Adressräumen

@@ -1,5 +1,5 @@
 /*
- * Kryptografie-Bausteine für TLS 1.3 und signierte Updates.
+ * Kryptografie-Bausteine für TLS 1.3, SSH und signierte Updates.
  *
  * Alles hier ist für HelloOS geschrieben und gegen eine etablierte Bibliothek
  * geprüft (siehe tests/crypto_test.c). Es ist aber keine gehärtete
@@ -86,6 +86,12 @@ bool aes_ctr_init(aes_ctr_t *ctx, const uint8_t *key, size_t key_len,
 /* Ver- und Entschlüsseln sind dasselbe; der Zustand läuft über Aufrufe weiter. */
 void aes_ctr_crypt(aes_ctr_t *ctx, const uint8_t *in, uint8_t *out, size_t len);
 
+/* --- Aus einem Passwort einen Schlüssel machen (für geschützte SSH-Schlüssel) ------ */
+
+/* false: Der Speicher reicht nicht, oder eine Angabe ist leer. */
+bool bcrypt_pbkdf(const char *password, size_t password_len, const uint8_t *salt, size_t salt_len,
+                  uint32_t rounds, uint8_t *out, size_t out_len);
+
 /* --- Elliptische Kurve 25519 ------------------------------------------------------ */
 
 /* Schlüsselaustausch: out = scalar * point (X25519, RFC 7748). */
@@ -96,7 +102,12 @@ void x25519_public(uint8_t out[32], const uint8_t scalar[32]);
 bool ed25519_verify(const uint8_t signature[64], const uint8_t public_key[32],
                     const void *message, size_t len);
 
-/* --- Signaturen prüfen: RSA und ECDSA (für Zertifikate) --------------------------- */
+/* Unterschreiben; das Geheimnis sind 32 beliebige, zufällige Bytes. */
+void ed25519_public(uint8_t public_key[32], const uint8_t secret[32]);
+void ed25519_sign(uint8_t signature[64], const uint8_t secret[32], const uint8_t public_key[32],
+                  const void *message, size_t len);
+
+/* --- Signaturen mit RSA und ECDSA (für Zertifikate und die SSH-Anmeldung) ---------- */
 
 typedef enum { KEY_NONE, KEY_RSA, KEY_EC_P256, KEY_EC_P384 } key_type_t;
 
@@ -116,6 +127,18 @@ bool rsa_pss_verify(const public_key_t *key, hash_alg_t alg, const uint8_t *hash
 /* signature ist DER-kodiert: SEQUENCE { r, s }. */
 bool ecdsa_verify(const public_key_t *key, const uint8_t *hash, size_t hash_len,
                   const uint8_t *signature, size_t len);
+
+/*
+ * Unterschreiben. secret ist bei RSA der geheime Exponent, len die Länge des
+ * Moduls; bei ECDSA sind secret, r und s so lang wie eine Koordinate (32 oder
+ * 48 Bytes). false: Der Schlüssel ist unbrauchbar.
+ */
+bool rsa_pkcs1_sign(const public_key_t *key, const uint8_t *secret, size_t secret_len,
+                    hash_alg_t alg, const uint8_t *hash, uint8_t *signature, size_t len);
+bool ecdsa_sign(key_type_t type, const uint8_t *secret, const uint8_t *hash, size_t hash_len,
+                uint8_t *r, uint8_t *s);
+/* Der öffentliche Punkt (X und Y hintereinander) zu einem geheimen Wert */
+bool ec_public(key_type_t type, const uint8_t *secret, uint8_t *point);
 
 /*
  * Schlüsselaustausch über P-256 (ECDH). Punkte sind X und Y hintereinander

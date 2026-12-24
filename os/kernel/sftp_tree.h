@@ -25,7 +25,8 @@ typedef struct {
 typedef struct {
     bool upload;                        /* sonst: vom Server holen ... */
     bool deleting;                      /* ... oder dort löschen */
-    bool link;                          /* zu löschen ist nur eine Verknüpfung */
+    int roots;                          /* so viel war beim Löschen ausgewählt ... */
+    bool link;                          /* ... darunter eine Verknüpfung */
     tree_item_t *items;                 /* Ordner stehen vor ihrem Inhalt */
     int count, capacity;
     int fresh;                          /* so viele davon gibt es am Ziel noch nicht */
@@ -84,10 +85,12 @@ bool tree_result(const tree_t *t, char *out, size_t size);
  * bleibt er stehen. Einer Verknüpfung wird nie gefolgt - sie selbst
  * verschwindet, ihr Ziel bleibt.
  *
- * files zählt wieder nur die Dateien; done und failed zählen hier alles.
+ * names nennt, was im Ordner there weg soll, hinter jedem Namen ein '/': Auf
+ * dem Server darf ein Name jedes andere Zeichen enthalten, auch '\n'. files
+ * zählt wieder nur die Dateien; done und failed zählen hier alles.
  */
-bool tree_plan_delete(tree_t *t, sftp_t *s, const char *path, tree_watch_t watch, void *ctx,
-                      char *error, size_t error_size);
+bool tree_plan_delete(tree_t *t, sftp_t *s, const char *names, const char *there,
+                      tree_watch_t watch, void *ctx, char *error, size_t error_size);
 /* "Ordner alt auf dem Server löschen?" und was das bedeutet */
 void tree_delete_question(const tree_t *t, char *what, size_t what_size, char *meaning,
                           size_t meaning_size);

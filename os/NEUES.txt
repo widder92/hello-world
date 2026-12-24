@@ -1,7 +1,11 @@
+HelloOS 0.34
+- Dateiübertragung: In beiden Listen markierst du mehreres auf einmal - mit Strg oder Umschalt beim Klicken oder mit Strg+A - und lädst es zusammen hoch, herunter oder löschst es.
+- Anmelden mit Schlüsseldatei statt Passwort: vorhandene Datei links markieren, rechts "Als Schlüssel verwenden". "Neuer Schlüssel" legt einen an. Im Terminal: sftp benutzer@server datei.
+- Noch nicht möglich: Text auf Webseiten markieren. Windows-Programme laufen nicht.
+
 HelloOS 0.33
 - Dateien, deren Name mit einem Punkt beginnt (.htaccess, .env), sind jetzt Dateien wie alle anderen: anlegen, bearbeiten, hoch- und herunterladen.
 - Dateiübertragung: Auf dem Server löschst du auch volle Ordner. Vorher steht da, wie viele Dateien damit endgültig weg sind. Im Terminal: sftp, dann rm.
-- Noch nicht möglich: Text auf Webseiten markieren. Windows-Programme laufen nicht.
 
 HelloOS 0.32
 - Texteditor in Farbe: Schlüsselwörter, Texte, Zahlen, Kommentare und HTML-Tags heben sich voneinander ab - in HTML, CSS, JavaScript, PHP, Python, C, SQL, JSON, Markdown und weiteren. Die Sprache erkennt er an der Endung des Dateinamens.

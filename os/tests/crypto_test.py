@@ -22,7 +22,7 @@ from cryptography import x509
 from cryptography.exceptions import InvalidTag
 from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa, x25519
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa, utils, x25519
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
 
@@ -171,6 +171,37 @@ case("ed25519",
      "1", "Ed25519, RFC 8032")
 
 
+# Unterschreiben ist bei Ed25519 eindeutig: dasselbe Ergebnis, Byte für Byte
+for i in range(60):
+    secret, message = rand(32), rand(rng.randrange(0, 300))
+    private = ed25519.Ed25519PrivateKey.from_private_bytes(secret)
+    public = private.public_key().public_bytes(serialization.Encoding.Raw,
+                                               serialization.PublicFormat.Raw)
+    case("ed25519_sign", [secret, message], (public + private.sign(message)).hex(),
+         "Ed25519, unterschreiben")
+
+# --- Vom Passwort zum Schlüssel: Vergleichswerte aus dem Paket "bcrypt" (bcrypt.kdf) ----
+for password, salt, rounds, expected in (
+        (b"geheim", b"salz", 1,
+         "c5d702fb298a7028ff5e975f0b1b5bdf0a787e3b9be0cc6be2050ace50710c70"),
+        (b"geheim", bytes(range(16)), 4,
+         "42efd57fdc894750b4e5205ac327a653cc1d5a6f476fe9281a01c254a4cd9e28"
+         "d5cd96b26a80e9671fd1e411cb02a955"),
+        ("Schlüssel 1!".encode(), bytes(range(200, 216)), 24,
+         "ca93eac57504d0848423d62b7b2c6fb09ab0d552271762871ad778dec4ba3cc6"
+         "af37e1dd096fcf5272d1d74a6023cd1f"),
+        (b"x", b"\0", 2,
+         "088b027726956cd73f6f82123f2932d5f7563d351c525e101919fe0fbc1c8844"
+         "b02b348f7c8faf84c25a43e3986ef6b72b4a62c4c08b3ce42cc0cb6324534235"
+         "67927bf8e0230585896ad92a3ab1908ad36ba57275e65644b646196c7581b025"
+         "c67a5d8f"),
+        (b"p" * 100, b"y" * 70, 3, "e80b79cf4afaaa6ee81b5e068218a36d")):
+    case("bcrypt", [password, salt, bytes([rounds]), bytes([len(expected) // 2])], expected,
+         "bcrypt_pbkdf, %d Runden" % rounds)
+for fields in ((b"", b"salz", b"\1", b"\x20"), (b"x", b"", b"\1", b"\x20"),
+               (b"x", b"salz", b"\0", b"\x20"), (b"x", b"salz", b"\1", b"\0")):
+    case("bcrypt", fields, "FAIL", "bcrypt_pbkdf, leere Angabe")
+
 # --- SHA-2 mit wählbarem Verfahren, RSA und ECDSA (für Zertifikate) -------------------
 HASHES = [(0, hashes.SHA256(), hashlib.sha256), (1, hashes.SHA384(), hashlib.sha384),
           (2, hashes.SHA512(), hashlib.sha512)]
@@ -247,6 +278,34 @@ for index, curve, size in ((0, ec.SECP256R1(), 32), (1, ec.SECP384R1(), 48)):
         case("ecdsa", [bytes([index]), bytes(bad), digest, signature], "0",
              "ECDSA, Punkt nicht auf der Kurve")
 
+
+# Unterschreiben: RSA mit PKCS#1 ist eindeutig. ECDSA prüft tests/sshkey_test.py.
+for bits in (2048, 2056, 3072, 4096):
+    signer = rsa.generate_private_key(65537, bits)
+    numbers = signer.private_numbers()
+    n = numbers.public_numbers.n.to_bytes(bits // 8, "big")
+    for index, algorithm in enumerate((hashes.SHA256(), hashes.SHA384(), hashes.SHA512())):
+        digest = rand(algorithm.digest_size)
+        fields = [bytes([index]), n, b"\1\0\1"]
+        case("rsa_sign", fields + [numbers.d.to_bytes(bits // 8, "big"), digest],
+             signer.sign(digest, padding.PKCS1v15(), utils.Prehashed(algorithm)).hex(),
+             "RSA-%d, unterschreiben" % bits)
+    case("rsa_sign", fields + [(numbers.d ^ 2).to_bytes(bits // 8, "big"), digest], "FAIL",
+         "RSA, falscher geheimer Exponent")
+
+for index, curve in enumerate((ec.SECP256R1(), ec.SECP384R1())):
+    size = curve.key_size // 8
+    order = int(("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+                 "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf"
+                 "581a0db248b0a77aecec196accc52973")[index], 16)
+    for value in [1, 2, 3, order - 1, order - 2] + [rng.getrandbits(size * 8 - 1) for _ in range(8)]:
+        point = ec.derive_private_key(value, curve).public_key().public_numbers()
+        case("ec_public", [bytes([index]), value.to_bytes(size, "big")],
+             (point.x.to_bytes(size, "big") + point.y.to_bytes(size, "big")).hex(),
+             "%s, öffentlicher Punkt" % curve.name)
+    for value in (0, order, order + 1, (1 << (size * 8)) - 1):
+        case("ec_public", [bytes([index]), value.to_bytes(size, "big")], "FAIL",
+             "%s, unmöglicher geheimer Wert" % curve.name)
 
 # --- Zertifikate und Vertrauensketten ---------------------------------------------------
 NOW = datetime.datetime(2026, 11, 11, 12, 0, 0)
@@ -398,7 +457,7 @@ def main():
         sources = [os.path.join(HERE, "crypto_test.c")] + [
             os.path.join(KERNEL, name)
             for name in ("crypto_hash.c", "crypto_aead.c", "crypto_aes.c", "crypto_curve.c",
-                         "crypto_pk.c", "x509.c")]
+                         "crypto_bcrypt.c", "crypto_pk.c", "x509.c")]
         subprocess.run(["cc", "-O2", "-Wall", "-o", binary] + sources, check=True)
         result = subprocess.run([binary], input="\n".join(c[0] for c in cases) + "\n",
                                 capture_output=True, text=True, check=True)

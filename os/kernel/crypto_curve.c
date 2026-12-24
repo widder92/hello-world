@@ -229,7 +229,7 @@ void x25519_public(uint8_t out[32], const uint8_t scalar[32])
     x25519(out, scalar, base_point);
 }
 
-/* --- Ed25519: Signaturen prüfen -------------------------------------------------------- */
+/* --- Ed25519: Signaturen -------------------------------------------------------- */
 
 /* Punkt auf der Kurve -x^2 + y^2 = 1 + d x^2 y^2, als (X:Y:Z:T) mit T = XY/Z. */
 typedef struct {
@@ -385,20 +385,21 @@ static void curve_init(void)
     initialized = true;
 }
 
+/* Ordnung der Punktgruppe: So viele verschiedene Vielfache hat der Basispunkt. */
+static const uint8_t order[32] = {
+    0xED, 0xD3, 0xF5, 0x5C, 0x1A, 0x63, 0x12, 0x58, 0xD6, 0x9C, 0xF7,
+    0xA2, 0xDE, 0xF9, 0xDE, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+};
+
 bool ed25519_verify(const uint8_t signature[64], const uint8_t public_key[32],
                     const void *message, size_t len)
 {
-    /* Ordnung der Punktgruppe; der Teil s der Signatur muss kleiner sein. */
-    static const uint8_t order[32] = {
-        0xED, 0xD3, 0xF5, 0x5C, 0x1A, 0x63, 0x12, 0x58, 0xD6, 0x9C, 0xF7,
-        0xA2, 0xDE, 0xF9, 0xDE, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
-    };
     if (!initialized)
         curve_init();
 
     const uint8_t *r = signature;
-    const uint8_t *s = signature + 32;
+    const uint8_t *s = signature + 32;  /* muss kleiner sein als die Ordnung */
     for (int i = 31; i >= 0; i--) {
         if (s[i] < order[i])
             break;
@@ -430,4 +431,102 @@ bool ed25519_verify(const uint8_t signature[64], const uint8_t public_key[32],
     uint8_t encoded[32];
     point_encode(encoded, &sum);
     return memcmp(encoded, r, 32) == 0;
+}
+
+/* Der Rest beim Teilen durch die Ordnung: Bit für Bit von oben, wie beim schriftlichen Teilen */
+static void scalar_reduce(uint8_t out[32], const uint8_t in[64])
+{
+    uint8_t rest[33] = { 0 };
+    for (int bit = 511; bit >= 0; bit--) {
+        uint8_t less[33];
+        uint32_t carry = (in[bit / 8] >> (bit % 8)) & 1;
+        for (int i = 0; i < 33; i++) {
+            carry |= (uint32_t)rest[i] << 1;
+            rest[i] = (uint8_t)carry;
+            carry >>= 8;
+        }
+        int borrow = 0;
+        for (int i = 0; i < 33; i++) {
+            const int d = rest[i] - (i < 32 ? order[i] : 0) - borrow;
+            less[i] = (uint8_t)d;
+            borrow = d < 0;
+        }
+        if (!borrow)
+            memcpy(rest, less, sizeof(rest));
+    }
+    memcpy(out, rest, 32);
+}
+
+/* out = (a * b + c) modulo der Ordnung; alles mit dem niederwertigsten Byte zuerst */
+static void scalar_multiply_add(uint8_t out[32], const uint8_t a[32], const uint8_t b[32],
+                                const uint8_t c[32])
+{
+    uint8_t product[64];
+    uint32_t carry = 0, column[64] = { 0 };
+    for (int i = 0; i < 32; i++) {
+        column[i] += c[i];
+        for (int k = 0; k < 32; k++)
+            column[i + k] += (uint32_t)a[i] * b[k];
+    }
+    for (int i = 0; i < 64; i++) {
+        carry += column[i];
+        product[i] = (uint8_t)carry;
+        carry >>= 8;
+    }
+    scalar_reduce(out, product);
+}
+
+/* Aus dem Geheimnis: der Faktor a, die Zutat für den Zufallswert und der Punkt A = a*B */
+static void expand_secret(const uint8_t secret[32], uint8_t expanded[64])
+{
+    sha512_t hash;
+    sha512_init(&hash);
+    sha512_update(&hash, secret, 32);
+    sha512_final(&hash, expanded);
+    expanded[0] &= 248;                 /* vorgeschriebene Form des Faktors */
+    expanded[31] &= 127;
+    expanded[31] |= 64;
+}
+
+void ed25519_public(uint8_t public_key[32], const uint8_t secret[32])
+{
+    uint8_t expanded[64];
+    point_t a;
+    if (!initialized)
+        curve_init();
+    expand_secret(secret, expanded);
+    point_multiply(&a, &base_point, expanded, 256);
+    point_encode(public_key, &a);
+    memset(expanded, 0, sizeof(expanded));
+}
+
+void ed25519_sign(uint8_t signature[64], const uint8_t secret[32], const uint8_t public_key[32],
+                  const void *message, size_t len)
+{
+    uint8_t expanded[64], digest[64], r[32], h[32];
+    sha512_t hash;
+    point_t point;
+    if (!initialized)
+        curve_init();
+    expand_secret(secret, expanded);
+
+    /* r muss für jede Nachricht anders sein, sonst verrät sich das Geheimnis. */
+    sha512_init(&hash);
+    sha512_update(&hash, expanded + 32, 32);
+    sha512_update(&hash, message, len);
+    sha512_final(&hash, digest);
+    scalar_reduce(r, digest);
+    point_multiply(&point, &base_point, r, 256);
+    point_encode(signature, &point);
+
+    /* s = r + SHA-512(R || A || Nachricht) * a */
+    sha512_init(&hash);
+    sha512_update(&hash, signature, 32);
+    sha512_update(&hash, public_key, 32);
+    sha512_update(&hash, message, len);
+    sha512_final(&hash, digest);
+    scalar_reduce(h, digest);
+    scalar_multiply_add(signature + 32, h, expanded, r);
+    memset(expanded, 0, sizeof(expanded));
+    memset(r, 0, sizeof(r));
 }

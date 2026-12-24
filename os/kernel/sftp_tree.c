@@ -461,25 +461,55 @@ static bool expand_doomed(const work_t *w, int index)
     return ok;
 }
 
-bool tree_plan_delete(tree_t *t, sftp_t *s, const char *path, tree_watch_t watch, void *ctx,
-                      char *error, size_t error_size)
+/* Nimmt auf, was ausgewählt ist. false: Speicher oder Verbindung sind am Ende. */
+static bool add_doomed(const work_t *w, const char *names, const char *folder)
+{
+    tree_t *t = w->t;
+    char name[256], there[1024];
+    sftp_entry_t info;
+    while (*names && go_on(w)) {
+        size_t n = 0;
+        for (; *names && *names != '/'; names++) {
+            if (n + 1 < sizeof(name))
+                name[n++] = *names;
+        }
+        name[n] = '\0';
+        names += *names == '/';
+        if (!n || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+            continue;                   /* nie der Ordner, in dem das alles liegt */
+        sftp_join(folder, name, there, sizeof(there));
+        if (strlen(there) + 1 == sizeof(there)) {
+            leave_out(t, name, fs_error_text(FS_ERR_LONG));
+        } else if (!sftp_lstat(w->s, there, &info)) {
+            leave_out(t, name, sftp_error(w->s));
+        } else {
+            t->link = t->link || info.link;
+            t->roots++;
+            if (!add(t, NULL, there, -1, info.directory, true, info.link ? 0 : info.size))
+                return false;
+        }
+        if (!sftp_alive(w->s))
+            return false;
+    }
+    return true;
+}
+
+bool tree_plan_delete(tree_t *t, sftp_t *s, const char *names, const char *there,
+                      tree_watch_t watch, void *ctx, char *error, size_t error_size)
 {
     const work_t w = { t, s, watch, ctx };
-    sftp_entry_t info;
     memset(t, 0, sizeof(*t));
     t->deleting = true;
-    if (!sftp_lstat(s, path, &info)) {
-        ksnprintf(error, error_size, "%s: %s", fs_base_name(path), sftp_error(s));
-        return false;
-    }
-    t->link = info.link;
-    bool ok = add(t, NULL, path, -1, info.directory, true, info.link ? 0 : info.size);
+    bool ok = add_doomed(&w, names, there);
     for (int i = 0; ok && i < t->count && go_on(&w); i++)
         ok = !t->items[i].folder || expand_doomed(&w, i);
-    if (!ok || t->cancelled)
-        strlcpy(error, t->cancelled ? "Abgebrochen" : !sftp_alive(s) ? sftp_error(s)
-                                                    : "Nicht genug Speicher", error_size);
-    return ok && !t->cancelled;
+    if (ok && !t->cancelled && t->count > 0)
+        return true;
+    strlcpy(error, t->cancelled ? "Abgebrochen" : !sftp_alive(s) ? sftp_error(s)
+                   : !ok ? "Nicht genug Speicher" : t->left_out ? t->left_out_why
+                                                                : "Es gibt nichts zu löschen",
+            error_size);
+    return false;
 }
 
 void tree_delete(tree_t *t, sftp_t *s, tree_watch_t watch, void *ctx)
@@ -581,10 +611,10 @@ bool tree_result(const tree_t *t, char *out, size_t size)
     return missing == 0 && !t->unsaved;
 }
 
-/* "8 Dateien und 1 Ordner" - ohne den Ordner, um den es geht */
+/* "8 Dateien und 1 Ordner" - geht es nur um einen Ordner, dann ohne ihn */
 static void contents(const tree_t *t, char *out, size_t size)
 {
-    const int files = t->files, folders = t->count - t->files - 1;
+    const int files = t->files, folders = t->count - t->files - (t->roots == 1);
     int n = 0;
     out[0] = '\0';
     if (files > 0)
@@ -598,10 +628,22 @@ void tree_delete_question(const tree_t *t, char *what, size_t what_size, char *m
 {
     char inside[64], amount[32];
     const tree_item_t *root = &t->items[0];
-    ksnprintf(what, what_size, "%s %s auf dem Server löschen?",
-              t->link ? "Verknüpfung" : root->folder ? "Ordner" : "Datei", fs_base_name(root->there));
     contents(t, inside, sizeof(inside));
     format_bytes(t->bytes, amount, sizeof(amount));
+    if (t->roots > 1) {
+        ksnprintf(what, what_size, t->roots == 2 ? "%s und %d weiteren Eintrag auf dem Server löschen?"
+                                                 : "%s und %d weitere Einträge auf dem Server löschen?",
+                  fs_base_name(root->there), t->roots - 1);
+        if (t->link && !t->left_out)
+            ksnprintf(meaning, meaning_size,
+                      "Endgültig weg: %s. Die Ziele von Verknüpfungen bleiben.", inside);
+        else
+            ksnprintf(meaning, meaning_size, "Damit sind %s endgültig weg (%s).%s%s", inside, amount,
+                      t->left_out ? " Nicht ganz zu sehen - " : "", t->left_out_why);
+        return;
+    }
+    ksnprintf(what, what_size, "%s %s auf dem Server löschen?",
+              t->link ? "Verknüpfung" : root->folder ? "Ordner" : "Datei", fs_base_name(root->there));
     if (t->link)
         strlcpy(meaning, "Worauf sie zeigt, bleibt erhalten.", meaning_size);
     else if (!root->folder)
@@ -626,7 +668,10 @@ bool tree_delete_result(const tree_t *t, char *out, size_t size)
     else if (t->failed)
         ksnprintf(out, size, "%d von %d gelöscht, %d nicht - %s", t->done, t->count,
                   t->count - t->done, t->failed_why);
-    else {
+    else if (t->roots > 1) {
+        contents(t, inside, sizeof(inside));
+        ksnprintf(out, size, "%d Einträge auf dem Server gelöscht, zusammen %s", t->roots, inside);
+    } else {
         contents(t, inside, sizeof(inside));
         ksnprintf(out, size, t->count > 1 ? "%s auf dem Server gelöscht, darin %s"
                                           : "%s auf dem Server gelöscht", name, inside);
