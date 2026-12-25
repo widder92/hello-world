@@ -202,6 +202,50 @@ for fields in ((b"", b"salz", b"\1", b"\x20"), (b"x", b"", b"\1", b"\x20"),
                (b"x", b"salz", b"\0", b"\x20"), (b"x", b"salz", b"\1", b"\0")):
     case("bcrypt", fields, "FAIL", "bcrypt_pbkdf, leere Angabe")
 
+# --- Für Schlüsseldateien von PuTTY: SHA-1, AES-CBC und Argon2 ----------------------------
+for n in list(range(0, 130)) + [1000]:
+    data = rng.randbytes(n)
+    case("sha1", [data], hashlib.sha1(data).hexdigest(), "SHA-1, %d Bytes" % n)
+for n in (0, 1, 20, 63, 64, 65, 200):
+    key, data = rng.randbytes(n), rng.randbytes(rng.randrange(300))
+    case("hmac1", [key, data], hmac.new(key, data, hashlib.sha1).hexdigest(), "HMAC-SHA-1")
+for i in range(60):
+    key, iv, data = rng.randbytes((16, 24, 32)[i % 3]), rng.randbytes(16), rng.randbytes(16 * (i % 11))
+    encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    case("cbc", [key, iv, encryptor.update(data)], hexs(data), "AES-CBC")
+case("cbc", [bytes(32), bytes(16), bytes(17)], "FAIL", "AES-CBC, kein ganzer Block")
+case("cbc", [bytes(31), bytes(16), bytes(16)], "FAIL", "AES-CBC, Schlüssellänge")
+
+
+def argon2_fields(kind, password, salt, kib, passes, lanes, length):
+    return [password, salt, bytes([kind]) + kib.to_bytes(3, "big") + bytes([passes, lanes, length])]
+
+
+# Aus den Tests der Referenzfassung
+for kind, kib, passes, expected in (
+        (1, 65536, 2, "c1628832147d9720c5bd1cfd61367078729f6dfb6f8fea9ff98158e0d7816ed0"),
+        (2, 65536, 2, "09316115d5cf24ed5a15a31a3ba326e5cf32edc24702987c02b6566f61913cf7")):
+    case("argon2", argon2_fields(kind, b"password", b"somesalt", kib, passes, 1, 32), expected,
+         "Argon2, Beispiel der Referenzfassung")
+try:
+    from cryptography.hazmat.primitives.kdf import argon2 as reference
+    ARGON2 = [reference.Argon2d, reference.Argon2i, reference.Argon2id]
+except (ImportError, AttributeError):
+    ARGON2 = []
+    print("Argon2: nur feste Beispiele, das Paket cryptography kennt es noch nicht")
+for i in range(150 if ARGON2 else 0):
+    kind, lanes, passes = i % 3, rng.choice((1, 1, 2, 3, 4, 7)), rng.randrange(1, 6)
+    kib = rng.choice((8 * lanes, 8 * lanes + 5, 600, 1024, 1100 + rng.randrange(900)))
+    password, salt = rng.randbytes(rng.randrange(1, 200)), rng.randbytes(rng.choice((8, 16, 40)))
+    length = rng.choice((4, 32, 63, 64, 65, 80, 96, 97, 200))
+    expected = ARGON2[kind](salt=salt, length=length, iterations=passes, lanes=lanes,
+                            memory_cost=kib).derive(password)
+    case("argon2", argon2_fields(kind, password, salt, kib, passes, lanes, length), expected.hex(),
+         "Argon2, Art %d, %d KiB, %d Durchgänge, %d lanes, %d Bytes" % (kind, kib, passes, lanes,
+                                                                       length))
+case("argon2", argon2_fields(2, b"x", b"somesalt", 8, 0, 1, 32), "FAIL", "Argon2, kein Durchgang")
+case("argon2", argon2_fields(2, b"x", b"somesalt", 15, 1, 2, 32), "FAIL", "Argon2, zu wenig Speicher")
+
 # --- SHA-2 mit wählbarem Verfahren, RSA und ECDSA (für Zertifikate) -------------------
 HASHES = [(0, hashes.SHA256(), hashlib.sha256), (1, hashes.SHA384(), hashlib.sha384),
           (2, hashes.SHA512(), hashlib.sha512)]
@@ -457,7 +501,7 @@ def main():
         sources = [os.path.join(HERE, "crypto_test.c")] + [
             os.path.join(KERNEL, name)
             for name in ("crypto_hash.c", "crypto_aead.c", "crypto_aes.c", "crypto_curve.c",
-                         "crypto_bcrypt.c", "crypto_pk.c", "x509.c")]
+                         "crypto_bcrypt.c", "crypto_argon2.c", "crypto_pk.c", "x509.c")]
         subprocess.run(["cc", "-O2", "-Wall", "-o", binary] + sources, check=True)
         result = subprocess.run([binary], input="\n".join(c[0] for c in cases) + "\n",
                                 capture_output=True, text=True, check=True)

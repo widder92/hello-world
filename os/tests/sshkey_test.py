@@ -2,12 +2,15 @@
 """Prüft das Lesen, Benutzen und Erzeugen von SSH-Schlüsseldateien (kernel/sshkey.c).
 
 Die Schlüssel erzeugt das Paket "cryptography" in allen Formaten, die es gibt;
-es prüft auch jede Unterschrift. Ist ssh-keygen installiert, kommen dessen
-Dateien dazu, und es muss umgekehrt lesen können, was HelloOS schreibt.
+es prüft auch jede Unterschrift. Dateien im Format von PuTTY baut dieses Skript
+selbst zusammen. Sind ssh-keygen und puttygen installiert, kommen deren Dateien
+dazu, und ssh-keygen muss umgekehrt lesen können, was HelloOS schreibt.
 
 Aufruf (im Verzeichnis os/): python3 tests/sshkey_test.py build/sshkey_test
 """
 import base64
+import hashlib
+import hmac
 import os
 import random
 import shutil
@@ -17,6 +20,8 @@ import tempfile
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed25519, padding, rsa, utils
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.kdf import argon2
 
 rng = random.Random(20261224)
 tasks = []                              # (Befehl, Prüfung, Beschreibung)
@@ -84,6 +89,86 @@ def good(text, public, note, password=b""):
     task("read", [text, password, message], readable(public, message), note)
 
 
+# --- Dateien im Format von PuTTY --------------------------------------------------------
+KDFS = {"Argon2d": argon2.Argon2d, "Argon2i": argon2.Argon2i, "Argon2id": argon2.Argon2id}
+
+
+def ssh_string(data):
+    return len(data).to_bytes(4, "big") + data
+
+
+def ssh_number(value):
+    return ssh_string(value.to_bytes(value.bit_length() // 8 + 1, "big") if value else b"")
+
+
+def ppk(key, version, password=b"", kdf="Argon2id", kib=256, passes=3, lanes=1, end=b"\r\n",
+        comment="Schlüssel: für den Server".encode(), change=lambda secret: secret):
+    blob = public_blob(key.public_key())
+    algorithm = ssh_strings(blob)[0]
+    if isinstance(key, ed25519.Ed25519PrivateKey):
+        secret = ssh_string(key.private_bytes_raw())
+    elif isinstance(key, rsa.RSAPrivateKey):
+        n = key.private_numbers()
+        secret = b"".join(map(ssh_number, (n.d, n.p, n.q, n.iqmp)))
+    else:
+        secret = ssh_number(key.private_numbers().private_value)
+    secret = change(secret)
+    encryption = b"aes256-cbc" if password else b"none"
+    if password:
+        secret += hashlib.sha1(secret).digest()[:-len(secret) % 16]
+    lines = [b"PuTTY-User-Key-File-%d: %s" % (version, algorithm), b"Encryption: " + encryption,
+             b"Comment: " + comment]
+    cipher_key, iv, mac_key, digest = b"", bytes(16), b"", hashlib.sha256
+    if version == 2:
+        cipher_key = b"".join(hashlib.sha1(bytes([0, 0, 0, i]) + password).digest() for i in (0, 1))
+        mac_key = hashlib.sha1(b"putty-private-key-file-mac-key" + password).digest()
+        digest = hashlib.sha1
+    elif password:
+        salt = bytes(rng.getrandbits(8) for _ in range(16))
+        derived = KDFS[kdf](salt=salt, length=80, iterations=passes, lanes=lanes,
+                            memory_cost=kib).derive(password)
+        cipher_key, iv, mac_key = derived[:32], derived[32:48], derived[48:]
+    mac = hmac.new(mac_key, b"".join(map(ssh_string, (algorithm, encryption, comment, blob, secret))),
+                   digest).hexdigest()
+    if password:
+        secret = Cipher(algorithms.AES(cipher_key[:32]), modes.CBC(iv)).encryptor().update(secret)
+
+    def block(name, data):
+        text = base64.b64encode(data)
+        parts = [text[i:i + 64] for i in range(0, len(text), 64)]
+        return [b"%s: %d" % (name, len(parts))] + parts
+    lines += block(b"Public-Lines", blob)
+    if password and version == 3:
+        lines += [b"Key-Derivation: " + kdf.encode(), b"Argon2-Memory: %d" % kib,
+                  b"Argon2-Passes: %d" % passes, b"Argon2-Parallelism: %d" % lanes,
+                  b"Argon2-Salt: " + salt.hex().encode()]
+    lines += block(b"Private-Lines", secret) + [b"Private-MAC: " + mac.encode()]
+    return end.join(lines) + end
+
+
+def putty_tasks(name, key):
+    public = key.public_key()
+    for version in (2, 3):
+        note = "%s von PuTTY, Version %d" % (name, version)
+        text = ppk(key, version, end=rng.choice((b"\r\n", b"\n", b"\r")))
+        good(text, public, note)
+        good(text, public, note, b"unnoetig")
+        password = rng.choice((b"x", "Straße 7".encode(), b"y" * 120))
+        locked = ppk(key, version, password, rng.choice(list(KDFS)), rng.choice((64, 256, 500)),
+                     rng.randrange(1, 5), rng.choice((1, 2, 4)))
+        good(locked, public, note + ", geschützt", password)
+        task("read", [locked], refused("PROTECTED", "mit einem Passwort", 1), note + ", ohne Passwort")
+        task("read", [locked, password + b"x"], refused("WRONG", "passt nicht", 1), note + ", falsch")
+        for part, passphrase in ((text, b""), (locked, password)):
+            task("damage", [part, passphrase, "%d" % (40 if name.startswith("RSA") else 80)],
+                 lambda answer: answer == "ok", note + ", beschädigt")
+        # Jede Änderung außerhalb der Zeilenenden muss an der Prüfsumme auffallen.
+        for old, new in ((b"Comment: Sch", b"Comment: sch"), (b"Private-MAC: ", b"Private-MAC: 0")):
+            task("read", [text.replace(old, new)], refused("BAD", "beschädigt", 1), note + ", verändert")
+        task("read", [text[:text.index(b"Private-Lines")]], refused("BAD", "beschädigt", 1),
+             note + ", abgeschnitten")
+
+
 keys = [("Ed25519", ed25519.Ed25519PrivateKey.generate()) for _ in range(12)]
 keys += [("P-256", ec.generate_private_key(ec.SECP256R1())) for _ in range(12)]
 keys += [("P-384", ec.generate_private_key(ec.SECP384R1())) for _ in range(6)]
@@ -109,6 +194,7 @@ for name, key in keys:
         if form != FORMAT.OpenSSH:
             locked = key.private_bytes(ENCODING.PEM, form, serialization.BestAvailableEncryption(b"x"))
             task("read", [locked, b"x"], refused("BAD", "ssh-keygen -p -f", 1), note + ", geschützt")
+    putty_tasks(name, key)
     line = public.public_bytes(ENCODING.OpenSSH, serialization.PublicFormat.OpenSSH)
     task("read", [line + b" ich@pc\n"], refused("BAD", "nur der öffentliche Teil", 0),
          name + ", öffentlicher Teil")
@@ -122,11 +208,31 @@ for name, key, words in (
         ("P-521", ec.generate_private_key(ec.SECP521R1()), "nur Ed25519")):
     for form in (FORMAT.OpenSSH, FORMAT.PKCS8, FORMAT.TraditionalOpenSSL):
         task("read", [key.private_bytes(ENCODING.PEM, form, PLAIN)], refused("BAD", words, 1), name)
+    for version in (2, 3):
+        task("read", [ppk(key, version)], refused("BAD", words, 1), name + " von PuTTY")
 old = dsa.generate_private_key(2048)
 task("read", [old.private_bytes(ENCODING.PEM, FORMAT.TraditionalOpenSSL, PLAIN)],
      refused("BAD", "nur Ed25519", 1), "DSA")
+task("read", [b"PuTTY-User-Key-File-1: ssh-rsa\r\nEncryption: none\r\n"],
+     refused("BAD", "neu speichern", 1), "PuTTY, Version 1")
 task("read", [b"PuTTY-User-Key-File-3: ssh-ed25519\r\nEncryption: none\r\n"],
-     refused("BAD", "PuTTYgen", 1), "PuTTY")
+     refused("BAD", "beschädigt", 1), "PuTTY, nur der Anfang")
+putty = keys[0][1]
+other = ed25519.Ed25519PrivateKey.generate().private_bytes_raw()
+task("read", [ppk(putty, 3, change=lambda secret: ssh_string(other))],
+     refused("BAD", "beschädigt", 1), "PuTTY, fremder öffentlicher Teil")
+task("read", [ppk(putty, 3, change=lambda secret: secret[:-1])],
+     refused("BAD", "beschädigt", 1), "PuTTY, geheimer Teil zu kurz")
+costly = ppk(putty, 3, b"x")
+for old, new in ((b"Memory: 256", b"Memory: 4000000"), (b"Passes: 3", b"Passes: 4000000000"),
+                 (b"Memory: 256\r\nArgon2-Passes: 3\r\nArgon2-Parallelism: 1",
+                  b"Memory: 4096\r\nArgon2-Passes: 3\r\nArgon2-Parallelism: 100")):
+    task("read", [costly.replace(old, new), b"x"], refused("BAD", "zu aufwendig", 1), "PuTTY, " + new.decode())
+for old, new in ((b"Memory: 256", b"Memory: 7"), (b"Passes: 3", b"Passes: 0"), (b"Argon2id", b"Argon3"),
+                 (b"aes256-cbc", b"aes128-cbc"), (b"Salt: ", b"Salt: " + b"00" * 60)):
+    task("read", [costly.replace(old, new), b"x"], refused("BAD", "beschädigt", 1), "PuTTY, " + new.decode())
+for version in (2, 3):
+    task("memory", [ppk(putty, version, b"x"), b"x"], lambda answer: answer == "ok", "PuTTY, kein Speicher")
 task("read", [b""], refused("BAD", "keine Schlüsseldatei", 0), "leer")
 task("read", [b"<html>-----BEGIN</html>"], refused("BAD", "keine Schlüsseldatei", 0), "Webseite")
 task("read", [b"A" * 16385], refused("BAD", "keine Schlüsseldatei", 0), "zu groß")
@@ -225,7 +331,10 @@ def main():
                 count += 1
         for i, args in enumerate([["-t", "ed25519"], ["-t", "ecdsa"], ["-t", "ecdsa", "-b", "384"],
                                   ["-t", "rsa", "-b", "2048"], ["-t", "ed25519", "-Z", "aes128-ctr"],
-                                  ["-t", "ed25519", "-Z", "aes192-ctr"]] if tool else []):
+                                  ["-t", "ed25519", "-Z", "aes192-ctr"],
+                                  ["-t", "ed25519", "-Z", "aes128-cbc"],
+                                  ["-t", "rsa", "-b", "2048", "-Z", "aes192-cbc"],
+                                  ["-t", "ecdsa", "-Z", "aes256-cbc"]] if tool else []):
             for password in ("", "Straße 7"):
                 path = os.path.join(folder, "k%d%d" % (i, bool(password)))
                 keygen(folder, *args, "-a", "3", "-N", password, "-f", path)
@@ -235,18 +344,36 @@ def main():
                 if password:
                     task("read", [text, b"falsch"], refused("WRONG", "passt nicht", 1), "falsch")
         if tool:
-            path = os.path.join(folder, "cbc")
-            keygen(folder, "-t", "ed25519", "-Z", "aes256-cbc", "-N", "geheim", "-f", path)
+            path = os.path.join(folder, "gcm")
+            keygen(folder, "-t", "ed25519", "-Z", "aes256-gcm@openssh.com", "-N", "geheim", "-f", path)
             with open(path, "rb") as f:
                 task("read", [f.read(), b"geheim"], refused("BAD", "ssh-keygen -p -Z aes256-ctr", 1),
-                     "aes256-cbc")
+                     "aes256-gcm")
+        putty_tool = shutil.which("puttygen")
+        password_file = os.path.join(folder, "passwort")
+        with open(password_file, "wb") as f:
+            f.write("Straße 7".encode())
+        for i, (name, key) in enumerate(keys if putty_tool else []):
+            source, path = os.path.join(folder, "quelle%d" % i), os.path.join(folder, "p%d.ppk" % i)
+            with open(os.open(source, os.O_WRONLY | os.O_CREAT, 0o600), "wb") as f:
+                f.write(key.private_bytes(ENCODING.PEM, FORMAT.OpenSSH, PLAIN))
+            for options in ("version=2", "version=3,kdf=argon2id,memory=%d,passes=%d,parallelism=%d"
+                            % (rng.choice((64, 1024, 8192)), rng.randrange(1, 14), rng.randrange(1, 4))):
+                for password in ("", "Straße 7"):
+                    subprocess.run([putty_tool, source, "-O", "private", "-o", path, "--ppk-param",
+                                    options, "--new-passphrase", password_file if password else
+                                    os.devnull], check=True, capture_output=True)
+                    with open(path, "rb") as f:
+                        good(f.read(), key.public_key(), "puttygen, %s, %s" % (name, options),
+                             password.encode())
         failures += run(binary, tasks)
         count += len(tasks)
     finally:
         shutil.rmtree(folder)
 
     print("Schlüsseldateien: %d Prüfungen, %d Fehler%s"
-          % (count, failures, "" if tool else " (ssh-keygen fehlt: ohne dessen Dateien)"))
+          % (count, failures, "".join(" (%s fehlt: ohne dessen Dateien)" % name for name, there in
+                                      (("ssh-keygen", tool), ("puttygen", putty_tool)) if not there)))
     sys.exit(1 if failures else 0)
 
 

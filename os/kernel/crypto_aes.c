@@ -1,8 +1,9 @@
 /*
  * AES im Zählermodus (CTR), wie ihn SSH verwendet: Die Blockchiffre
  * verschlüsselt einen hochzählenden Zähler, das Ergebnis wird als
- * Schlüsselstrom mit den Daten verknüpft. Gebraucht wird deshalb nur die
- * Verschlüsselungsrichtung von AES.
+ * Schlüsselstrom mit den Daten verknüpft. Dafür genügt die
+ * Verschlüsselungsrichtung von AES. Schlüsseldateien sind auch mit AES-CBC
+ * geschützt; nur dort wird die Gegenrichtung gebraucht.
  *
  * Die S-Box wird über eine Tabelle nachgeschlagen - einfach, aber nicht
  * gegen Angriffe über Laufzeit oder Cache gehärtet.
@@ -119,4 +120,61 @@ void aes_ctr_crypt(aes_ctr_t *ctx, const uint8_t *in, uint8_t *out, size_t len)
         }
         out[i] = in[i] ^ ctx->stream[ctx->used++];
     }
+}
+
+/* --- AES-CBC, nur entschlüsseln ------------------------------------------------------------- */
+
+/* Multiplikation im Körper GF(2^8) */
+static uint8_t times(uint8_t a, uint8_t b)
+{
+    uint8_t sum = 0;
+    for (; b; b >>= 1, a = xtime(a)) {
+        if (b & 1)
+            sum ^= a;
+    }
+    return sum;
+}
+
+/* encrypt_block() Schritt für Schritt rückwärts */
+static void decrypt_block(const aes_ctr_t *ctx, const uint8_t inverse[256], uint8_t block[16])
+{
+    uint8_t t[16];
+    for (int round = ctx->rounds; round > 0; round--) {
+        for (int i = 0; i < 16; i++)
+            t[i] = block[i] ^ ctx->round_keys[round][i];
+        for (int c = 0; round < ctx->rounds && c < 4; c++) {
+            uint8_t col[4];
+            memcpy(col, t + 4 * c, 4);
+            for (int r = 0; r < 4; r++)
+                t[4 * c + r] = (uint8_t)(times(col[r], 14) ^ times(col[(r + 1) % 4], 11) ^
+                                         times(col[(r + 2) % 4], 13) ^ times(col[(r + 3) % 4], 9));
+        }
+        for (int c = 0; c < 4; c++) {
+            for (int r = 0; r < 4; r++)
+                block[4 * ((c + r) % 4) + r] = inverse[t[4 * c + r]];
+        }
+    }
+    for (int i = 0; i < 16; i++)
+        block[i] ^= ctx->round_keys[0][i];
+}
+
+bool aes_cbc_decrypt(const uint8_t *key, size_t key_len, const uint8_t iv[16], uint8_t *data,
+                     size_t len)
+{
+    aes_ctr_t aes;
+    uint8_t inverse[256], before[16], cipher[16];
+    if (len % 16 || !aes_ctr_init(&aes, key, key_len, iv))
+        return false;
+    for (int i = 0; i < 256; i++)
+        inverse[sbox[i]] = (uint8_t)i;
+    memcpy(before, iv, 16);
+    for (; len > 0; len -= 16, data += 16) {
+        memcpy(cipher, data, 16);
+        decrypt_block(&aes, inverse, data);
+        for (int i = 0; i < 16; i++)    /* jeder Block ist mit dem davor verknüpft */
+            data[i] ^= before[i];
+        memcpy(before, cipher, 16);
+    }
+    memset(&aes, 0, sizeof(aes));
+    return true;
 }

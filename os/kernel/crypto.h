@@ -36,6 +36,19 @@ void sha512_init(sha512_t *ctx);
 void sha512_update(sha512_t *ctx, const void *data, size_t len);
 void sha512_final(sha512_t *ctx, uint8_t out[64]);
 
+/* SHA-1 gilt als gebrochen; ältere Schlüsseldateien von PuTTY brauchen es noch. */
+typedef struct {
+    uint32_t state[5];
+    uint64_t length;
+    uint8_t buffer[64];
+    size_t used;
+} sha1_t;
+
+void sha1_init(sha1_t *ctx);
+void sha1_update(sha1_t *ctx, const void *data, size_t len);
+void sha1_final(sha1_t *ctx, uint8_t out[20]);
+void hmac_sha1(const uint8_t *key, size_t key_len, const void *data, size_t len, uint8_t out[20]);
+
 /* Für Zertifikate: Hashfunktion zur Laufzeit wählbar */
 typedef enum { HASH_SHA256, HASH_SHA384, HASH_SHA512 } hash_alg_t;
 #define HASH_MAX 64
@@ -86,11 +99,22 @@ bool aes_ctr_init(aes_ctr_t *ctx, const uint8_t *key, size_t key_len,
 /* Ver- und Entschlüsseln sind dasselbe; der Zustand läuft über Aufrufe weiter. */
 void aes_ctr_crypt(aes_ctr_t *ctx, const uint8_t *in, uint8_t *out, size_t len);
 
+/* Entschlüsselt an Ort und Stelle, was mit AES-CBC geschützt ist; len: ganze Blöcke zu 16. */
+bool aes_cbc_decrypt(const uint8_t *key, size_t key_len, const uint8_t iv[16], uint8_t *data,
+                     size_t len);
+
 /* --- Aus einem Passwort einen Schlüssel machen (für geschützte SSH-Schlüssel) ------ */
 
 /* false: Der Speicher reicht nicht, oder eine Angabe ist leer. */
 bool bcrypt_pbkdf(const char *password, size_t password_len, const uint8_t *salt, size_t salt_len,
                   uint32_t rounds, uint8_t *out, size_t out_len);
+
+typedef enum { ARGON2_D, ARGON2_I, ARGON2_ID } argon2_t;
+
+/* memory_kib KiB Speicher (mindestens 8 je lane), passes Durchgänge; sonst wie oben. */
+bool argon2(argon2_t type, const void *password, size_t password_len, const uint8_t *salt,
+            size_t salt_len, uint32_t memory_kib, uint32_t passes, uint32_t lanes, uint8_t *out,
+            size_t out_len);
 
 /* --- Elliptische Kurve 25519 ------------------------------------------------------ */
 

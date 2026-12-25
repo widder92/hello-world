@@ -2,7 +2,8 @@
  * Schlüsseldateien für die Anmeldung an einem SSH-Server.
  *
  * Gelesen werden Ed25519, ECDSA (P-256, P-384) und RSA (2048 bis 4096 Bit)
- *   - im Format von OpenSSH, auch mit Passwort geschützt (aes*-ctr),
+ *   - im Format von OpenSSH, auch mit Passwort geschützt (aes*-ctr, aes*-cbc),
+ *   - im Format von PuTTY (.ppk, Version 2 und 3), auch mit Passwort geschützt,
  *   - im älteren PEM-Format ("BEGIN RSA PRIVATE KEY", "BEGIN EC PRIVATE KEY",
  *     "BEGIN PRIVATE KEY"), wenn sie dort nicht geschützt sind.
  * Neue Schlüssel sind immer Ed25519 im Format von OpenSSH.

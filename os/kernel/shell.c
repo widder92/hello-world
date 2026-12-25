@@ -957,9 +957,14 @@ static bool sftp_trust(void *ctx, const char *server, const char *type,
     return yes_no();
 }
 
-/* Liest eine Zeile, ohne sie anzuzeigen; false bei Abbruch. */
-static bool read_secret(char *out, size_t size)
+/*
+ * Liest eine Zeile, ohne sie anzuzeigen (außer mit show); false bei Abbruch.
+ * early_enter: Ein Enter gleich zu Beginn gilt nicht - es gehört noch zu der
+ * Frage davor, bei der ein "j" genügt hätte.
+ */
+static bool read_answer(char *out, size_t size, bool show, bool early_enter)
 {
+    const uint64_t asked = time_ms();
     size_t len = 0;
     for (;;) {
         int c = console_getchar();
@@ -968,23 +973,49 @@ static bool read_secret(char *out, size_t size)
             kprintf("\n");
             return false;
         }
+        if (c == '\n' && early_enter && len == 0 && time_ms() - asked < 1000)
+            continue;
         if (c == '\n')
             break;
+        const size_t before = len;
         if (c == '\b') {
             while (len > 0 && ((uint8_t)out[len - 1] & 0xC0) == 0x80)
                 len--;
             if (len > 0)
                 len--;
+            if (show && len < before)
+                kprintf("\b \b");
         } else if (c >= 32 && c < 0x80 && c != 127 && len + 1 < size) {
             out[len++] = (char)c;
         } else if (c >= 0x80 && c < 0x800 && len + 2 < size) {
             out[len++] = (char)(0xC0 | (c >> 6));
             out[len++] = (char)(0x80 | (c & 0x3F));
         }
+        if (show && len > before)
+            console_write(out + before, len - before);
     }
     out[len] = '\0';
     kprintf("\n");
     return true;
+}
+
+static bool read_secret(char *out, size_t size)
+{
+    return read_answer(out, size, false, false);
+}
+
+/* Der Server will zur Anmeldung noch etwas wissen. */
+static bool sftp_ask(void *ctx, const char *about, const char *question, bool secret, char *answer,
+                     size_t size)
+{
+    char text[200];
+    (void)ctx;
+    strlcpy(text, question, sizeof(text));
+    const size_t n = strlen(text);
+    if (n > 0 && text[n - 1] == ':')
+        text[n - 1] = '\0';
+    kprintf("%s\n%s%s: ", about, text, secret ? " (wird nicht angezeigt)" : "");
+    return read_answer(answer, size, !secret, true);
 }
 
 /* Zeigt, was sich beim Übertragen tut: Prozente, bei mehreren Dateien auch die Namen. */
@@ -1330,7 +1361,7 @@ static void cmd_sftp(shell_t *sh, char *args)
     char error[200];
     ssh_options_t options = {
         .host = at + 1, .port = (uint16_t)port, .user = target,
-        .password = password, .key = key, .trust = sftp_trust,
+        .password = password, .key = key, .trust = sftp_trust, .ask = sftp_ask,
     };
     kprintf("Verbinde mit %s ...\n", at + 1);
     sftp_t *s = sftp_connect(&options, error, sizeof(error));

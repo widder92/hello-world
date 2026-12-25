@@ -160,6 +160,31 @@ int main(void)
                 print_hex(out, field[3][0]);
             else
                 printf("FAIL\n");
+        } else if (strcmp(command, "argon2") == 0) {
+            /* Felder: Passwort, Salz, Angaben (Art, KiB als 3 Bytes, Durchgänge, lanes, Länge) */
+            const uint8_t *a = field[2];
+            if (argon2((argon2_t)a[0], field[0], field_len[0], field[1], field_len[1],
+                       (uint32_t)a[1] << 16 | (uint32_t)a[2] << 8 | a[3], a[4], a[5], out, a[6]))
+                print_hex(out, a[6]);
+            else
+                printf("FAIL\n");
+        } else if (strcmp(command, "sha1") == 0) {
+            sha1_t ctx;
+            sha1_init(&ctx);
+            sha1_update(&ctx, field[0], field_len[0] / 3);
+            sha1_update(&ctx, field[0] + field_len[0] / 3, field_len[0] - field_len[0] / 3);
+            sha1_final(&ctx, out);
+            print_hex(out, 20);
+        } else if (strcmp(command, "hmac1") == 0) {
+            hmac_sha1(field[0], field_len[0], field[1], field_len[1], out);
+            print_hex(out, 20);
+        } else if (strcmp(command, "cbc") == 0) {
+            /* Felder: Schlüssel, Startwert, Verschlüsseltes */
+            memcpy(out, field[2], field_len[2]);
+            if (aes_cbc_decrypt(field[0], field_len[0], field[1], out, field_len[2]))
+                print_hex(out, field_len[2]);
+            else
+                printf("FAIL\n");
         } else if (strcmp(command, "hash") == 0) {
             /* Felder: Verfahren (0 = SHA-256, 1 = SHA-384, 2 = SHA-512), Daten */
             hash_compute((hash_alg_t)field[0][0], field[1], field_len[1], out);

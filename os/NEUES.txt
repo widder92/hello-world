@@ -1,7 +1,11 @@
+HelloOS 0.35
+- Dateiübertragung: Schlüsseldateien von PuTTY (.ppk) gehen jetzt direkt, auch mit Passwort - ohne Umwandeln.
+- Server, die nach dem Schlüssel noch ein Passwort oder einen Code vom Handy verlangen: HelloOS fragt danach, im Fenster unten, im Terminal in der nächsten Zeile.
+- Noch nicht möglich: Text auf Webseiten markieren. Windows-Programme laufen nicht.
+
 HelloOS 0.34
 - Dateiübertragung: In beiden Listen markierst du mehreres auf einmal - mit Strg oder Umschalt beim Klicken oder mit Strg+A - und lädst es zusammen hoch, herunter oder löschst es.
 - Anmelden mit Schlüsseldatei statt Passwort: vorhandene Datei links markieren, rechts "Als Schlüssel verwenden". "Neuer Schlüssel" legt einen an. Im Terminal: sftp benutzer@server datei.
-- Noch nicht möglich: Text auf Webseiten markieren. Windows-Programme laufen nicht.
 
 HelloOS 0.33
 - Dateien, deren Name mit einem Punkt beginnt (.htaccess, .env), sind jetzt Dateien wie alle anderen: anlegen, bearbeiten, hoch- und herunterladen.

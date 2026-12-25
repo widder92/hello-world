@@ -12,6 +12,7 @@ static const file_type_t types[] = {
     TEXT("json", "Daten"), TEXT("xml", "Daten"), TEXT("svg", "Daten"),
     TEXT("ini", "Einstellungen"), TEXT("conf", "Einstellungen"), TEXT("yml", "Einstellungen"),
     TEXT("htaccess", "Einstellungen"), TEXT("pub", "Schlüssel"), TEXT("pem", "Schlüssel"),
+    TEXT("ppk", "Schlüssel"),
     TEXT("c", "Quelltext"), TEXT("h", "Quelltext"), TEXT("sql", "Quelltext"),
     { "pdf", "PDF", ICON_FILE, NULL }, { "zip", "Archiv", ICON_FILE, NULL },
 };

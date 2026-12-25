@@ -6,7 +6,7 @@ bedient (Symbole, Startmenü, Dateimanager mit Ordnern, Papierkorb,
 Einstellungen),
 Netzwerk, einem eigenen Browser (mit eigener JavaScript-Maschine), Texteditor,
 verschlüsselter Dateiübertragung (SFTP), signierten Updates und eingebautem
-Claude. Kein Linux, kein GRUB, keine fremde Bibliothek: rund 83 000 Zeilen C
+Claude. Kein Linux, kein GRUB, keine fremde Bibliothek: rund 84 000 Zeilen C
 und etwas Assembler.
 
 ![Der Desktop mit eigenem Hintergrundbild, dem Programm „Dateien" und der Bildanzeige](docs/screenshot.png)
@@ -1022,17 +1022,28 @@ selbst verlässt den Rechner dabei nie.
 - **Im Terminal:** `sftp benutzer@server id_ed25519` meldet sich mit dem Schlüssel
   an, `schluessel` legt im aktuellen Ordner einen neuen an.
 
-Gelesen werden Ed25519, ECDSA (P-256 und P-384) und RSA (2048 bis 4096 Bit) im
-Format von OpenSSH, mit oder ohne Passwort, dazu ungeschützte PEM-Dateien
-(`BEGIN RSA PRIVATE KEY`, `BEGIN EC PRIVATE KEY`, `BEGIN PRIVATE KEY`). Schlüssel
-von PuTTY (`.ppk`) musst du erst umwandeln: in PuTTYgen „Conversions → Export
-OpenSSH key". Eine PEM-Datei mit Passwort wandelt `ssh-keygen -p -f datei` um.
+Gelesen werden Ed25519, ECDSA (P-256 und P-384) und RSA (2048 bis 4096 Bit), mit
+oder ohne Passwort, im Format von OpenSSH und von PuTTY (`.ppk`, Version 2 und 3 –
+auch WinSCP und FileZilla benutzen solche Dateien). Dazu kommen ungeschützte
+PEM-Dateien (`BEGIN RSA PRIVATE KEY`, `BEGIN EC PRIVATE KEY`, `BEGIN PRIVATE KEY`);
+eine PEM-Datei mit Passwort wandelst du am PC mit `ssh-keygen -p -f datei` um.
 
 **Gib einem Schlüssel ein Passwort.** Ohne Passwort kann sich jeder, der den Stick
 in die Hand bekommt, damit bei deinem Server anmelden. Am besten legst du neue
 Schlüssel auf einem Rechner an, dessen Prozessor einen Zufallsgenerator hat
 (RDRAND – bei Intel seit 2012, bei AMD seit 2015); sonst kommt der Zufall nur aus
 den Zeitpunkten von Tasten und Netzwerkpaketen.
+
+#### Server, die noch etwas wissen wollen
+
+Manche Server geben sich mit einem allein nicht zufrieden: Sie wollen nach dem
+Schlüssel noch das Passwort deines Zugangs oder einen Code vom Handy (etwa aus
+Google Authenticator), oder zum Passwort einen Code dazu. HelloOS stellt die Frage
+dann unten im Fenster – im Terminal in der nächsten Zeile. Enter schickt die
+Antwort an den Server, Esc (im Terminal Strg+C) bricht ab. Was der Server selbst
+schreibt, steht hinter „Der Server schreibt:" oder „Der Server fragt:"; ist es
+länger, etwa eine Auswahl, zeigt das Fenster es oben rechts. Das Passwort deiner
+Schlüsseldatei braucht er nie; HelloOS schickt es ihm auch nicht.
 
 #### Was geht und was nicht
 
@@ -1044,8 +1055,9 @@ Was **nicht** geht:
 
 - **kein FTP und kein FTPS** – nur SFTP. Bietet dein Hoster ausschließlich FTP
   an, kann HelloOS dort nichts übertragen.
-- Server, die **Schlüssel und Passwort zusammen** verlangen (oder einen Code vom
-  Handy), lehnt HelloOS mit einer Meldung ab.
+- Server, die **zwei verschiedene Schlüssel** nacheinander verlangen, einen
+  Schlüssel auf einem USB-Sicherheitsstick (FIDO) oder eine Anmeldung über
+  Kerberos.
 - Je Datei gehen bis 32 MB, und HelloOS selbst fasst höchstens 1024 Dateien und
   Ordner – passt ein Ordner vom Server nicht mehr hinein, sagt es das vorher.
 - Beim Holen bleibt aus, was HelloOS nicht speichern kann: Namen mit Zeichen wie
@@ -1384,7 +1396,7 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `kernel/settings.c`, `kernel/settings_app.c`, `kernel/background.c` | Einstellungen merken und anwenden, das Fenster dazu, Farbverläufe und Bild für den Hintergrund |
 | `kernel/e1000.c`, `kernel/igc.c` | Treiber für Intel-Netzwerkkarten: e1000-Familie; I225/I226 und Verwandte |
 | `kernel/net.c`, `kernel/tcp.c` | ARP, IPv4, ICMP, UDP, DHCP, DNS; TCP |
-| `kernel/crypto_*.c` | SHA-2, HMAC/HKDF, ChaCha20-Poly1305, AES-CTR, X25519, Ed25519, RSA, ECDSA, ECDH, bcrypt |
+| `kernel/crypto_*.c` | SHA-1, SHA-2, HMAC/HKDF, ChaCha20-Poly1305, AES (CTR und CBC), X25519, Ed25519, RSA, ECDSA, ECDH, bcrypt, Argon2 |
 | `kernel/x509.c`, `kernel/tls_roots.*` | Zertifikate lesen und prüfen, eingebaute Wurzelzertifikate |
 | `kernel/tls.c`, `kernel/http.c`, `kernel/url.c` | TLS 1.3, HTTP-Client, Web-Adressen |
 | `kernel/layout.c` | der Seitenaufbau mit Kastenmodell: aus dem Abbild der Seite und ihren Stylesheets werden Kästen, Zeilen, Bilder und Felder mit ihrer Lage; auf Wunsch hält er fest, wo jedes Element steht (für Skripte) |
@@ -1423,7 +1435,7 @@ Bildspeicher. Er verteilt außerdem Tastatur und Maus an die Fenster.
 | `tests/textedit_test.c` | Textfeld und Zwischenablage prüfen: Markieren, Einfügen, Suchen, Ersetzen, Maus; zufällige Eingaben, bei denen Rückgängig jede frühere Fassung wiederbringen muss und die Farben immer zum Text passen, auch bei knappem Speicher |
 | `tests/highlight_test.c` | farbige Hervorhebung prüfen: Beispiele jeder Sprache, dazu Unsinn und Halbfertiges |
 | `tests/tree_test.c` | ganze Ordner über SFTP übertragen und löschen, gegen einen Server im Arbeitsspeicher: an jeder Stelle abgebrochen, Verbindung verloren, Speicher oder Datenträger voll – nie darf eine halbe Datei als fertig gelten oder beim Löschen etwas außerhalb des Ordners verschwinden |
-| `tests/sshkey_test.py` | Schlüsseldateien aller Arten und Formate, erzeugt mit `cryptography` und `ssh-keygen`: lesen, unterschreiben, Unterschrift gegenprüfen; dazu zufällig beschädigte Dateien und eigene Schlüssel, die `ssh-keygen` lesen muss |
+| `tests/sshkey_test.py` | Schlüsseldateien aller Arten und Formate, erzeugt mit `cryptography`, `ssh-keygen` und `puttygen`: lesen, unterschreiben, Unterschrift gegenprüfen; dazu zufällig beschädigte Dateien und eigene Schlüssel, die `ssh-keygen` lesen muss |
 | `tests/block_test.c` | Schreibsperre für interne Platten prüfen |
 | `tests/heap_test.c` | Kernel-Heap prüfen: zufälliges Anfordern und Freigeben, Verkettungen, voller Speicher |
 | `tests/js_test.c`, `tests/js/*.js`, `tests/js_oracle.js` | JavaScript-Maschine prüfen (auch mit ständiger Speicherbereinigung und mit verstümmelten Skripten); die Erwartungen prüft Node.js gegen, wenn es installiert ist |

@@ -16,6 +16,8 @@
 #define MAGIC         "openssh-key-v1"  /* gefolgt von einem Nullbyte */
 #define NEW_ROUNDS    24                /* wie bei OpenSSH */
 #define ROUNDS_MAX    20000
+#define ARGON2_KIB    (256 * 1024)      /* PuTTY nimmt 8192, wenn man nichts ändert */
+#define ARGON2_WORK   (8 * 1024 * 1024) /* KiB mal Durchgänge: mehr dauert zu lange */
 #define RSA_MAX       512
 #define MODULUS_MIN   256
 
@@ -48,6 +50,11 @@ static sshkey_result_t say(sshkey_result_t result, const char *text, char *error
 }
 
 static const char DAMAGED[] = "Die Schlüsseldatei ist beschädigt";
+static const char NO_MEMORY[] = "Nicht genug Speicher";
+static const char NEEDS_PASSWORD[] = "Der Schlüssel ist mit einem Passwort geschützt";
+static const char WRONG_PASSWORD[] = "Das Passwort passt nicht zu diesem Schlüssel";
+static const char OTHER_KIND[] =
+    "Diese Schlüsselart geht hier nicht - nur Ed25519, RSA und ECDSA (P-256, P-384)";
 
 /* --- Die Teile eines Schlüssels übernehmen und prüfen ------------------------------------------ */
 
@@ -133,17 +140,26 @@ static const char *read_inner(ssh_key_t *key, in_t i)
         return why ? why : b_len != kinds[kind].point_len || memcmp(key->point, b, b_len) ? DAMAGED
                                                                                         : NULL;
     }
-    return i.bad ? DAMAGED : "Diese Schlüsselart geht hier nicht - nur Ed25519, RSA und ECDSA (P-256, P-384)";
+    return i.bad ? DAMAGED : OTHER_KIND;
 }
 
-/* Schlüssel und Startwert für AES aus dem Passwort. false: Der Speicher reicht nicht. */
-static bool start_cipher(aes_ctr_t *aes, size_t key_len, const char *password, const uint8_t *salt,
-                         size_t salt_len, uint32_t rounds)
+/*
+ * Ver- oder entschlüsselt data mit einem Schlüssel aus dem Passwort. cbc geht
+ * nur in eine Richtung: entschlüsseln. false: Der Speicher reicht nicht.
+ */
+static bool openssh_cipher(uint8_t *data, size_t len, size_t key_len, bool cbc, const char *password,
+                           const uint8_t *salt, size_t salt_len, uint32_t rounds)
 {
     uint8_t derived[32 + 16];
-    const bool ok = bcrypt_pbkdf(password, strlen(password), salt, salt_len, rounds, derived,
-                                 key_len + 16) &&
-                    aes_ctr_init(aes, derived, key_len, derived + key_len);
+    aes_ctr_t aes;
+    bool ok = bcrypt_pbkdf(password, strlen(password), salt, salt_len, rounds, derived, key_len + 16);
+    if (ok && cbc) {
+        ok = aes_cbc_decrypt(derived, key_len, derived + key_len, data, len);
+    } else if (ok) {
+        aes_ctr_init(&aes, derived, key_len, derived + key_len);
+        aes_ctr_crypt(&aes, data, data, len);
+        memset(&aes, 0, sizeof(aes));
+    }
     memset(derived, 0, sizeof(derived));
     return ok;
 }
@@ -167,13 +183,19 @@ static sshkey_result_t read_openssh(ssh_key_t *key, uint8_t *data, size_t len, c
     if (i.bad || count != 1 || inner_len < 8)
         return say(SSHKEY_BAD, DAMAGED, error, error_size);
 
-    if (string_is(cipher, cipher_len, "aes256-ctr"))
-        key_len = 32;
-    else if (string_is(cipher, cipher_len, "aes192-ctr"))
-        key_len = 24;
-    else if (string_is(cipher, cipher_len, "aes128-ctr"))
-        key_len = 16;
-    else if (!string_is(cipher, cipher_len, "none"))
+    static const struct {
+        const char *name;
+        size_t key_len;
+    } ciphers[] = {
+        { "none", 0 },        { "aes256-ctr", 32 }, { "aes192-ctr", 24 }, { "aes128-ctr", 16 },
+        { "aes256-cbc", 32 }, { "aes192-cbc", 24 }, { "aes128-cbc", 16 },
+    };
+    size_t c = 0;
+    while (c < sizeof(ciphers) / sizeof(*ciphers) && !string_is(cipher, cipher_len, ciphers[c].name))
+        c++;
+    if (c < sizeof(ciphers) / sizeof(*ciphers))
+        key_len = ciphers[c].key_len;
+    else
         return say(SSHKEY_BAD, "Diese Verschlüsselung geht hier nicht - bitte am PC umwandeln: "
                                "ssh-keygen -p -Z aes256-ctr -f datei", error, error_size);
     if (key_len) {
@@ -181,21 +203,17 @@ static sshkey_result_t read_openssh(ssh_key_t *key, uint8_t *data, size_t len, c
         get_string(&o, &salt, &salt_len);
         const uint32_t rounds = get_u32(&o);
         if (o.bad || !string_is(kdf, kdf_len, "bcrypt") || salt_len == 0 || rounds == 0 ||
-            rounds > ROUNDS_MAX)
+            rounds > ROUNDS_MAX || inner_len % 16)
             return say(SSHKEY_BAD, DAMAGED, error, error_size);
         if (!password || !*password)
-            return say(SSHKEY_PROTECTED, "Der Schlüssel ist mit einem Passwort geschützt", error,
-                       error_size);
-        aes_ctr_t aes;
-        if (!start_cipher(&aes, key_len, password, salt, salt_len, rounds))
-            return say(SSHKEY_BAD, "Nicht genug Speicher", error, error_size);
-        aes_ctr_crypt(&aes, inner, data + (inner - data), inner_len);
-        memset(&aes, 0, sizeof(aes));
+            return say(SSHKEY_PROTECTED, NEEDS_PASSWORD, error, error_size);
+        if (!openssh_cipher(data + (inner - data), inner_len, key_len, c >= 4, password, salt,
+                            salt_len, rounds))
+            return say(SSHKEY_BAD, NO_MEMORY, error, error_size);
     }
     /* Am Anfang steht zweimal dieselbe Zahl: So ist ein falsches Passwort zu erkennen. */
     if (memcmp(inner, inner + 4, 4) != 0)
-        return key_len ? say(SSHKEY_WRONG, "Das Passwort passt nicht zu diesem Schlüssel", error,
-                             error_size)
+        return key_len ? say(SSHKEY_WRONG, WRONG_PASSWORD, error, error_size)
                        : say(SSHKEY_BAD, DAMAGED, error, error_size);
     const char *why = read_inner(key, (in_t){ inner + 8, inner + inner_len, false });
     return why ? say(SSHKEY_BAD, why, error, error_size) : SSHKEY_OK;
@@ -283,7 +301,7 @@ static const char *read_pem_any(ssh_key_t *key, in_t in)
     if (field_is(name, ec, sizeof(ec)))
         return read_pem_ec(key, inner, field(&algorithm, NAME));
     if (!field_is(name, ed25519, sizeof(ed25519)))
-        return "Diese Schlüsselart geht hier nicht - nur Ed25519, RSA und ECDSA (P-256, P-384)";
+        return OTHER_KIND;
     in_t secret = field(&inner, BYTES);
     return inner.bad ? DAMAGED : take_secret(key, ED25519, secret.p, (size_t)(secret.end - secret.p));
 }
@@ -331,12 +349,261 @@ static size_t base64_decode(const char *text, const char *end, uint8_t *out)
     return n;
 }
 
+/* --- Das Format von PuTTY ------------------------------------------------------------------------- */
+
+static const char PPK[] = "PuTTY-User-Key-File-";
+
+/* Ein Stück der Datei */
+typedef struct {
+    const char *p, *end;
+    bool bad;
+} text_t;
+
+/* Holt die nächste Zeile; sie endet mit \n, \r oder beidem. */
+static text_t next_line(text_t *t)
+{
+    text_t line = { t->p, t->p, t->bad || t->p == t->end };
+    while (line.end < t->end && *line.end != '\n' && *line.end != '\r')
+        line.end++;
+    t->p = line.end;
+    if (t->p < t->end)
+        t->p += t->end - t->p > 1 && t->p[0] == '\r' && t->p[1] == '\n' ? 2 : 1;
+    t->bad = line.bad;
+    return line;
+}
+
+/* Der Wert der nächsten Zeile, wenn sie so heißt; sonst ist t->bad gesetzt. */
+static text_t value_of(text_t *t, const char *name)
+{
+    text_t line = next_line(t);
+    const size_t n = strlen(name);
+    if (!line.bad && starts(line.p, line.end, name) && starts(line.p + n, line.end, ": "))
+        line.p += n + 2;
+    else
+        line.bad = t->bad = true;
+    return line;
+}
+
+static bool text_is(text_t t, const char *what)
+{
+    return string_is((const uint8_t *)t.p, (size_t)(t.end - t.p), what);
+}
+
+static uint32_t number_of(text_t *t, const char *name)
+{
+    const text_t value = value_of(t, name);
+    char digits[12];
+    uint32_t number = 0;
+    const size_t n = (size_t)(value.end - value.p);
+    if (!value.bad && n < sizeof(digits)) {
+        memcpy(digits, value.p, n);
+        digits[n] = '\0';
+        if (parse_uint(digits, &number))
+            return number;
+    }
+    t->bad = true;
+    return 0;
+}
+
+/* "name: 3", und in den nächsten drei Zeilen steht Base64. Liefert die Zahl der Bytes. */
+static size_t block_of(text_t *t, const char *name, uint8_t *out)
+{
+    const uint32_t lines = number_of(t, name);
+    const char *from = t->p;
+    for (uint32_t i = 0; i < lines && !t->bad; i++)
+        next_line(t);
+    const size_t n = t->bad ? 0 : base64_decode(from, t->p, out);
+    t->bad |= n == 0;
+    return n;
+}
+
+/* "name: 1f03..." mit höchstens max Bytes */
+static size_t hex_of(text_t *t, const char *name, uint8_t *out, size_t max)
+{
+    const text_t value = value_of(t, name);
+    size_t n = 0;
+    for (const char *p = value.p; p < value.end; p++, n++) {
+        const char c = *p;
+        const int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                          : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (digit < 0 || n >= 2 * max) {
+            t->bad = true;
+            return 0;
+        }
+        out[n / 2] = (uint8_t)(n % 2 ? out[n / 2] | digit : digit << 4);
+    }
+    t->bad |= n == 0 || n % 2;
+    return n / 2;
+}
+
+/* Woraus beim Schutz mit einem Passwort die Schlüssel entstehen */
+typedef struct {
+    uint32_t version;
+    argon2_t type;
+    uint32_t memory_kib, passes, lanes;
+    uint8_t salt[64];
+    size_t salt_len;
+} ppk_guard_t;
+
+typedef struct {
+    uint8_t cipher[32], iv[16], mac[32];
+    size_t mac_len;
+} ppk_keys_t;
+
+/* Ohne Passwort ("") gibt es nur den Schlüssel für die Prüfsumme. false: kein Speicher. */
+static bool ppk_keys(const ppk_guard_t *g, const char *password, ppk_keys_t *keys)
+{
+    static const char mac_name[] = "putty-private-key-file-mac-key";
+    const size_t password_len = strlen(password);
+    memset(keys, 0, sizeof(*keys));
+    if (g->version == 2) {              /* SHA-1, ohne jede Bremse */
+        uint8_t digest[20];
+        sha1_t ctx;
+        for (uint8_t i = 0; i < 2; i++) {
+            const uint8_t number[4] = { 0, 0, 0, i };
+            sha1_init(&ctx);
+            sha1_update(&ctx, number, 4);
+            sha1_update(&ctx, password, password_len);
+            sha1_final(&ctx, digest);
+            memcpy(keys->cipher + 20 * i, digest, i ? 12 : 20);
+        }
+        memset(digest, 0, sizeof(digest));
+        sha1_init(&ctx);
+        sha1_update(&ctx, mac_name, strlen(mac_name));
+        sha1_update(&ctx, password, password_len);
+        sha1_final(&ctx, keys->mac);
+        memset(&ctx, 0, sizeof(ctx));
+        keys->mac_len = 20;
+        return true;
+    }
+    if (!password_len)
+        return true;
+    uint8_t derived[32 + 16 + 32];
+    if (!argon2(g->type, password, password_len, g->salt, g->salt_len, g->memory_kib, g->passes,
+                g->lanes, derived, sizeof(derived)))
+        return false;
+    memcpy(keys->cipher, derived, 32);
+    memcpy(keys->iv, derived + 32, 16);
+    memcpy(keys->mac, derived + 48, 32);
+    keys->mac_len = 32;
+    memset(derived, 0, sizeof(derived));
+    return true;
+}
+
+/* Die beiden Hälften: Was sie enthalten, hängt vom Verfahren ab. */
+static const char *read_ppk_parts(ssh_key_t *key, text_t algorithm, in_t open, in_t secret)
+{
+    const uint8_t *type, *a, *b, *c;
+    size_t type_len, a_len, b_len, c_len;
+    get_string(&open, &type, &type_len);
+    if (open.bad || type_len != (size_t)(algorithm.end - algorithm.p) ||
+        memcmp(type, algorithm.p, type_len) != 0)
+        return DAMAGED;
+    if (text_is(algorithm, kinds[RSA].name)) {
+        get_string(&open, &b, &b_len);
+        get_string(&open, &a, &a_len);
+        get_string(&secret, &c, &c_len);
+        return open.bad || secret.bad ? DAMAGED : take_rsa(key, a, a_len, b, b_len, c, c_len);
+    }
+    for (kind_t kind = ED25519; kind <= ECDSA_384; kind++) {
+        if (!text_is(algorithm, kinds[kind].name))
+            continue;
+        if (kind != ED25519)
+            get_string(&open, &a, &a_len);          /* die Kurve; sie steckt schon im Namen */
+        get_string(&open, &b, &b_len);
+        get_string(&secret, &c, &c_len);
+        if (open.bad || secret.bad)
+            return DAMAGED;
+        const char *why = take_secret(key, kind, c, c_len);
+        return why ? why : b_len != kinds[kind].point_len || memcmp(key->point, b, b_len) ? DAMAGED
+                                                                                        : NULL;
+    }
+    return OTHER_KIND;
+}
+
+/* data bietet Platz für beide Hälften. */
+static sshkey_result_t read_ppk(ssh_key_t *key, const char *text, const char *end, uint8_t *data,
+                                const char *password, char *error, size_t error_size)
+{
+    ppk_guard_t guard = { .version = 3 };
+    text_t t = { text, end, false };
+    text_t algorithm = value_of(&t, "PuTTY-User-Key-File-3");
+    if (algorithm.bad) {
+        t = (text_t){ text, end, false };
+        algorithm = value_of(&t, "PuTTY-User-Key-File-2");
+        guard.version = 2;
+    }
+    if (algorithm.bad)
+        return say(SSHKEY_BAD, "Dieses alte Format von PuTTY geht hier nicht - bitte den Schlüssel in "
+                               "PuTTYgen laden und neu speichern", error, error_size);
+
+    const text_t encryption = value_of(&t, "Encryption"), comment = value_of(&t, "Comment");
+    const size_t open_len = block_of(&t, "Public-Lines", data);
+    uint8_t *secret = data + open_len, mac[32], expected[32];
+    const bool locked = text_is(encryption, "aes256-cbc");
+    if (!t.bad && !locked && !text_is(encryption, "none"))
+        t.bad = true;
+    if (locked && guard.version == 3) {
+        const text_t type = value_of(&t, "Key-Derivation");
+        guard.type = text_is(type, "Argon2d") ? ARGON2_D : text_is(type, "Argon2i") ? ARGON2_I
+                                                                                 : ARGON2_ID;
+        t.bad |= guard.type == ARGON2_ID && !text_is(type, "Argon2id");
+        guard.memory_kib = number_of(&t, "Argon2-Memory");
+        guard.passes = number_of(&t, "Argon2-Passes");
+        guard.lanes = number_of(&t, "Argon2-Parallelism");
+        guard.salt_len = hex_of(&t, "Argon2-Salt", guard.salt, sizeof(guard.salt));
+        t.bad |= guard.passes == 0 || guard.lanes == 0 || guard.memory_kib / 8 < guard.lanes;
+    }
+    const size_t secret_len = block_of(&t, "Private-Lines", secret);
+    const size_t mac_len = guard.version == 2 ? 20 : 32;
+    if (hex_of(&t, "Private-MAC", mac, sizeof(mac)) != mac_len || t.bad || (locked && secret_len % 16))
+        return say(SSHKEY_BAD, DAMAGED, error, error_size);
+    if (locked && (!password || !*password))
+        return say(SSHKEY_PROTECTED, NEEDS_PASSWORD, error, error_size);
+    if (guard.memory_kib > ARGON2_KIB || guard.lanes > 64 ||
+        (guard.passes && guard.memory_kib > ARGON2_WORK / guard.passes))
+        return say(SSHKEY_BAD, "Der Schutz dieses Schlüssels ist für HelloOS zu aufwendig - bitte in "
+                               "PuTTYgen mit weniger Argon2-Speicher speichern", error, error_size);
+
+    /* Die Prüfsumme gilt für alles, was in der Datei steht. */
+    ppk_keys_t keys;
+    const size_t covered_max = (size_t)(end - text) + 32;
+    uint8_t *covered = kmalloc(covered_max);
+    if (!covered || !ppk_keys(&guard, locked ? password : "", &keys)) {
+        kfree(covered);
+        return say(SSHKEY_BAD, NO_MEMORY, error, error_size);
+    }
+    if (locked)
+        aes_cbc_decrypt(keys.cipher, 32, keys.iv, secret, secret_len);
+    out_t o = { covered, 0, covered_max };
+    put_string(&o, algorithm.p, (size_t)(algorithm.end - algorithm.p));
+    put_string(&o, encryption.p, (size_t)(encryption.end - encryption.p));
+    put_string(&o, comment.p, (size_t)(comment.end - comment.p));
+    put_string(&o, data, open_len);
+    put_string(&o, secret, secret_len);
+    if (guard.version == 2)
+        hmac_sha1(keys.mac, keys.mac_len, covered, o.len, expected);
+    else
+        hmac_sha256(keys.mac, keys.mac_len, covered, o.len, expected);
+    memset(&keys, 0, sizeof(keys));
+    memset(covered, 0, covered_max);
+    kfree(covered);
+    if (memcmp(mac, expected, mac_len) != 0)
+        return locked ? say(SSHKEY_WRONG, WRONG_PASSWORD, error, error_size)
+                      : say(SSHKEY_BAD, DAMAGED, error, error_size);
+    const char *why = read_ppk_parts(key, algorithm, (in_t){ data, data + open_len, false },
+                                     (in_t){ secret, secret + secret_len, false });
+    return why ? say(SSHKEY_BAD, why, error, error_size) : SSHKEY_OK;
+}
+
+/* --- Welches Format ist es? ----------------------------------------------------------------------- */
+
 static const char BEGIN[] = "-----BEGIN ", DASHES[] = "-----";
 
 bool sshkey_is_secret(const char *text, size_t len)
 {
     const char *end = text + len;
-    if (find(text, end, "PuTTY-User-Key-File-"))
+    if (find(text, end, PPK))
         return true;
     for (const char *p = text; (p = find(p, end, BEGIN)) != NULL; p++) {
         const char *label = p + strlen(BEGIN), *stop = find(label, end, DASHES);
@@ -352,9 +619,8 @@ static sshkey_result_t read_file(ssh_key_t *key, const char *text, size_t len, u
     const char *end = text + len, *begin = find(text, end, BEGIN);
     while (text < end && (uint8_t)*text <= ' ')
         text++;
-    if (starts(text, end, "PuTTY-User-Key-File-"))
-        return say(SSHKEY_BAD, "Ein Schlüssel von PuTTY - bitte dort umwandeln: PuTTYgen, "
-                               "Conversions, Export OpenSSH key", error, error_size);
+    if (starts(text, end, PPK))
+        return read_ppk(key, text, end, data, password, error, error_size);
     if (starts(text, end, "ssh-") || starts(text, end, "ecdsa-") || starts(text, end, "sk-") ||
         starts(text, end, "---- BEGIN SSH2 PUBLIC KEY") || (begin && !sshkey_is_secret(text, len)))
         return say(SSHKEY_BAD, "Das ist nur der öffentliche Teil - gebraucht wird die geheime Datei "
@@ -371,7 +637,7 @@ static sshkey_result_t read_file(ssh_key_t *key, const char *text, size_t len, u
                                "umwandeln: ssh-keygen -p -f datei", error, error_size);
     const size_t n = base64_decode(body, last, data);
     const in_t in = { data, data + n, false }, none = { data, data, true };
-    const char *why = "Diese Schlüsselart geht hier nicht - nur Ed25519, RSA und ECDSA (P-256, P-384)";
+    const char *why = OTHER_KIND;
     if (n == 0)
         why = DAMAGED;
     else if (starts(label, stop, "OPENSSH "))
@@ -393,7 +659,7 @@ sshkey_result_t sshkey_read(const char *text, size_t len, const char *password, 
         return say(SSHKEY_BAD, "Das ist keine Schlüsseldatei", error, error_size);
     ssh_key_t *k = kzalloc(sizeof(*k));
     uint8_t *data = kmalloc(len + 1);
-    sshkey_result_t result = !k || !data ? say(SSHKEY_BAD, "Nicht genug Speicher", error, error_size)
+    sshkey_result_t result = !k || !data ? say(SSHKEY_BAD, NO_MEMORY, error, error_size)
                                          : read_file(k, text, len, data, password, error, error_size);
     if (data)
         memset(data, 0, len + 1);
@@ -503,13 +769,9 @@ bool sshkey_create(const char *password, const char *comment, char secret_text[S
     out_t o = { options, 0, sizeof(options) };
     bool ok = true;
     if (protect) {
-        aes_ctr_t aes;
         put_string(&o, salt, sizeof(salt));
         put_u32(&o, NEW_ROUNDS);
-        ok = start_cipher(&aes, 32, password, salt, sizeof(salt), NEW_ROUNDS);
-        if (ok)
-            aes_ctr_crypt(&aes, inner, inner, i.len);
-        memset(&aes, 0, sizeof(aes));
+        ok = openssh_cipher(inner, i.len, 32, false, password, salt, sizeof(salt), NEW_ROUNDS);
     }
 
     out_t d = { data, 0, sizeof(data) };

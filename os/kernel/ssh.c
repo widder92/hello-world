@@ -11,7 +11,9 @@
  *      NEWKEYS ist jedes Paket verschlüsselt und gegen Veränderung geschützt.
  *   4. Anmeldung mit Benutzername und Passwort - oder mit einem Schlüssel:
  *      Dann unterschreibt HelloOS H und den Benutzernamen, und der Server
- *      prüft das mit dem öffentlichen Teil, den er schon kennt.
+ *      prüft das mit dem öffentlichen Teil, den er schon kennt. Manchen
+ *      Servern genügt eines nicht: Sie nehmen es an und nennen, was noch
+ *      fehlt - ein Passwort oder Antworten auf ihre Fragen.
  *   5. Ein Kanal wird geöffnet und darin ein Dienst gestartet (SFTP).
  */
 #include "ssh.h"
@@ -77,7 +79,7 @@ struct ssh {
     char error[200];
     char server[96];                    /* "name:port" - so wird der Schlüssel gemerkt */
     ssh_trust_t trust;
-    void *trust_ctx;
+    void *ctx;
 
     uint8_t *in;                        /* vom Netz gelesen, noch nicht verarbeitet */
     size_t in_pos, in_len;
@@ -564,7 +566,7 @@ static bool check_host_key(ssh_t *ssh, const char *algorithm, const uint8_t *blo
         return true;
     /* Schlüsselart ohne den Zusatz des Signaturverfahrens anzeigen */
     const char *type = algorithm[0] == 'r' ? "ssh-rsa" : algorithm;
-    if (!ssh->trust || !ssh->trust(ssh->trust_ctx, ssh->server, type, fingerprint, have))
+    if (!ssh->trust || !ssh->trust(ssh->ctx, ssh->server, type, fingerprint, have))
         return fail(ssh, have ? "Abgebrochen: Der Schlüssel des Servers hat sich geändert"
                               : "Abgebrochen: Dem Schlüssel des Servers wurde nicht vertraut");
     known_store(ssh->server, type, fingerprint);
@@ -973,14 +975,54 @@ static bool pump(ssh_t *ssh)
 
 /* --- Anmeldung ---------------------------------------------------------------------------------- */
 
-/* Unterschreibt, was es nur in dieser Sitzung gibt; der Schlüssel selbst bleibt hier. */
-static bool send_signed_request(ssh_t *ssh, const char *user, const ssh_key_t *key)
+typedef enum { BY_KEY, BY_PASSWORD, BY_ANSWERS, METHODS } method_t;
+
+static const char *const method_name[METHODS] = { "publickey", "password", "keyboard-interactive" };
+
+typedef struct {
+    const ssh_options_t *options;
+    const char *password;               /* das der Benutzer schon eingegeben hat, sonst "" */
+    bool more;                          /* der Server hat etwas angenommen, will aber mehr */
+    bool asked;                         /* der Benutzer wurde seitdem etwas gefragt */
+} login_t;
+
+#define ANSWER_MAX 128
+
+static bool ask(ssh_t *ssh, login_t *login, const char *about, const char *question, bool secret,
+                char answer[ANSWER_MAX])
 {
-    uint8_t blob[SSHKEY_BLOB_MAX], covered[1600];
+    login->asked = true;
+    if (!login->options->ask ||
+        !login->options->ask(login->options->ctx, about, question, secret, answer, ANSWER_MAX)) {
+        memset(answer, 0, ANSWER_MAX);
+        return fail(ssh, "Anmeldung abgebrochen");
+    }
+    return true;
+}
+
+static out_t begin_login(ssh_t *ssh, const login_t *login, method_t method)
+{
     out_t m = begin(ssh, MSG_USERAUTH_REQUEST);
-    put_text(&m, user);
+    put_text(&m, login->options->user);
     put_text(&m, "ssh-connection");
-    put_text(&m, "publickey");
+    put_text(&m, method_name[method]);
+    return m;
+}
+
+/* Verschickt etwas Geheimes und lässt es nicht im Puffer stehen. */
+static bool send_secret(ssh_t *ssh, out_t *m)
+{
+    const bool sent = send_message(ssh, m);
+    memset(ssh->out, 0, PAYLOAD_MAX);
+    return sent;
+}
+
+/* Unterschreibt, was es nur in dieser Sitzung gibt; der Schlüssel selbst bleibt hier. */
+static bool request_by_key(ssh_t *ssh, const login_t *login)
+{
+    const ssh_key_t *key = login->options->key;
+    uint8_t blob[SSHKEY_BLOB_MAX], covered[1600];
+    out_t m = begin_login(ssh, login, BY_KEY);
     put_u8(&m, 1);
     put_text(&m, sshkey_algorithm(key));
     size_t n = sshkey_public(key, blob);
@@ -998,128 +1040,217 @@ static bool send_signed_request(ssh_t *ssh, const char *user, const ssh_key_t *k
     return send_message(ssh, &m);
 }
 
-static bool authenticate_with_key(ssh_t *ssh, const char *user, const ssh_key_t *key)
+static bool request_by_password(ssh_t *ssh, login_t *login)
+{
+    const bool known = !login->options->key && !login->more;
+    char typed[ANSWER_MAX] = "", question[160];
+    const char *about = login->more
+                            ? "Der Schlüssel stimmt. Der Server verlangt außerdem ein Passwort."
+                            : "Der Server nimmt hier keinen Schlüssel, er verlangt ein Passwort.";
+    ksnprintf(question, sizeof(question), "Passwort von %s:", login->options->user);
+    if (!known && !ask(ssh, login, about, question, true, typed))
+        return false;
+    out_t m = begin_login(ssh, login, BY_PASSWORD);
+    put_u8(&m, 0);
+    put_text(&m, known ? login->password : typed);
+    memset(typed, 0, sizeof(typed));
+    return send_secret(ssh, &m);
+}
+
+static bool request_by_answers(ssh_t *ssh, const login_t *login)
+{
+    out_t m = begin_login(ssh, login, BY_ANSWERS);
+    put_text(&m, "");                   /* Sprache */
+    put_text(&m, "");                   /* bestimmte Fragen: keine Wünsche */
+    return send_message(ssh, &m);
+}
+
+/* Kommt eines der Wörter in text vor? Groß und klein ist gleich. */
+static bool mentions(const char *text, const char *const words[])
+{
+    for (; *text; text++) {
+        for (int w = 0; words[w]; w++) {
+            size_t n = 0;
+            while (words[w][n] && (text[n] | 0x20) == words[w][n])
+                n++;
+            if (!words[w][n])
+                return true;
+        }
+    }
+    return false;
+}
+
+/* Fragt der Server hier nach dem Passwort - und nicht nach einem für nur ein Mal? */
+static bool about_password(const char *question)
+{
+    static const char *const password[] = { "password", "passwort", "kennwort", NULL };
+    static const char *const once[] = { "one", "einmal", "otp", "code", "token", NULL };
+    return mentions(question, password) && !mentions(question, once);
+}
+
+/*
+ * "keyboard-interactive": Der Server stellt beliebige Fragen. Die nach dem
+ * Passwort ist beantwortet, wenn der Benutzer es schon eingegeben hat (viele
+ * Server fragen es nur auf diesem Weg ab); alle anderen gehen an ihn.
+ */
+static bool answer_questions(ssh_t *ssh, login_t *login, in_t i)
+{
+    char note[300], about[640], prompt[600], typed[ANSWER_MAX] = "";
+    const uint8_t *text;
+    size_t len;
+    get_string(&i, &text, &len);        /* Name */
+    get_string(&i, &text, &len);        /* Anweisung */
+    copy_text(note, sizeof(note), text, len);
+    if (*note)
+        ksnprintf(about, sizeof(about), "Der Server schreibt: %s", note);
+    else
+        strlcpy(about, !login->options->key ? "Der Server fragt:"
+                       : login->more ? "Der Schlüssel stimmt. Der Server fragt außerdem:"
+                                     : "Der Server nimmt hier keinen Schlüssel, er fragt:",
+                sizeof(about));
+    get_string(&i, &text, &len);        /* Sprache */
+    const uint32_t count = get_u32(&i);
+    if (i.bad || count > 8)
+        return fail(ssh, "Unverständliche Rückfrage des Servers");
+
+    out_t m = begin(ssh, MSG_USERAUTH_INFO_RESPONSE);
+    put_u32(&m, count);
+    for (uint32_t n = 0; n < count; n++) {
+        get_string(&i, &text, &len);
+        while (len > 0 && text[len - 1] == ' ')
+            len--;
+        copy_text(prompt, sizeof(prompt), text, len);
+        const char *question = prompt;  /* die letzte Zeile; davor steht manchmal eine Auswahl */
+        for (char *p = prompt; *p; p++) {
+            if (*p == '\n')
+                question = p + 1;
+        }
+        if (question > prompt) {
+            prompt[question - prompt - 1] = '\0';
+            ksnprintf(about, sizeof(about), "Der Server schreibt: %s", prompt);
+        }
+        const bool secret = !get_u8(&i);
+        if (i.bad)
+            return fail(ssh, "Unverständliche Rückfrage des Servers");
+        if (*login->password && secret && about_password(question)) {
+            put_text(&m, login->password);
+            login->password = "";       /* fragt er noch einmal, war es falsch */
+            continue;
+        }
+        const bool ok = ask(ssh, login, about, question, secret, typed);
+        put_text(&m, typed);
+        memset(typed, 0, sizeof(typed));
+        if (!ok) {
+            memset(ssh->out, 0, PAYLOAD_MAX);
+            return false;
+        }
+    }
+    return send_secret(ssh, &m);
+}
+
+typedef enum { ACCEPTED, REFUSED, MORE, FAILED } verdict_t;
+
+/* Wartet auf das Urteil; bei REFUSED und MORE stehen in open die Verfahren, die noch gehen. */
+static verdict_t await_verdict(ssh_t *ssh, login_t *login, method_t method, bool open[METHODS])
 {
     const uint8_t *payload, *text;
     size_t len, text_len;
-    if (!send_signed_request(ssh, user, key))
-        return false;
-    for (;;) {
-        if (!read_packet(ssh, &payload, &len))
-            return false;
+    while (read_packet(ssh, &payload, &len)) {
         in_t i = { payload + 1, payload + len, false };
         switch (payload[0]) {
         case MSG_USERAUTH_SUCCESS:
-            return true;
+            return ACCEPTED;
         case MSG_DISCONNECT:
-            return disconnected(ssh, payload, len);
+            disconnected(ssh, payload, len);
+            return FAILED;
         case MSG_USERAUTH_BANNER:
         case MSG_IGNORE:
         case MSG_DEBUG:
             continue;
-        case MSG_USERAUTH_FAILURE:
+        case MSG_USERAUTH_FAILURE: {
             get_string(&i, &text, &text_len);
-            if (get_u8(&i) && !i.bad)   /* angenommen, aber es genügt ihm nicht */
-                return fail(ssh, "Der Server verlangt zusätzlich zum Schlüssel noch etwas - "
-                                 "das geht hier nicht");
-            if (!i.bad && !list_has(text, text_len, "publickey"))
-                return fail(ssh, "Der Server erlaubt keine Anmeldung mit Schlüsseldatei");
-            return fail(ssh, "Der Server kennt diesen Schlüssel nicht - oder den Benutzer %s nicht",
-                        user);
-        default:
-            return fail(ssh, "Unerwartete Antwort bei der Anmeldung (Nachricht %u)", payload[0]);
+            const bool more = get_u8(&i) && !i.bad;
+            for (int k = 0; k < METHODS; k++)
+                open[k] = !i.bad && list_has(text, text_len, method_name[k]);
+            return more ? MORE : REFUSED;
         }
+        case MSG_USERAUTH_INFO_REQUEST:
+            if (method == BY_ANSWERS) {
+                if (!answer_questions(ssh, login, i))
+                    return FAILED;
+                continue;
+            }
+            if (method == BY_PASSWORD) {        /* dieselbe Nummer, eine andere Bedeutung */
+                fail(ssh, "Der Server verlangt ein neues Passwort - bitte zuerst dort ändern");
+                return FAILED;
+            }
+            break;
+        default:
+            break;
+        }
+        fail(ssh, "Unerwartete Antwort bei der Anmeldung (Nachricht %u)", payload[0]);
+        return FAILED;
     }
+    return FAILED;
 }
 
-static bool authenticate(ssh_t *ssh, const char *user, const char *password, const ssh_key_t *key)
+static bool authenticate(ssh_t *ssh, const ssh_options_t *options)
 {
     const uint8_t *payload;
     size_t len;
-    bool interactive = false;           /* schon auf "keyboard-interactive" gewechselt */
-
     out_t m = begin(ssh, MSG_SERVICE_REQUEST);
     put_text(&m, "ssh-userauth");
     if (!send_message(ssh, &m) ||
         !expect(ssh, MSG_SERVICE_ACCEPT, true, &payload, &len))
         return false;
-    if (key)
-        return authenticate_with_key(ssh, user, key);
 
-    m = begin(ssh, MSG_USERAUTH_REQUEST);
-    put_text(&m, user);
-    put_text(&m, "ssh-connection");
-    put_text(&m, "password");
-    put_u8(&m, 0);
-    put_text(&m, password);
-    bool sent = send_message(ssh, &m);
-    memset(ssh->out, 0, PAYLOAD_MAX);   /* das Passwort nicht im Puffer stehen lassen */
-    if (!sent)
-        return false;
+    /* Neben einem Schlüssel gilt das Passwort nicht: Es ist oft das der Schlüsseldatei. */
+    login_t login = { .options = options, .password = options->key ? "" : options->password };
+    method_t method = options->key ? BY_KEY : BY_PASSWORD;
+    bool open[METHODS], key_done = false;
+    for (int step = 0; step < 8; step++) {
+        const bool sent = method == BY_KEY        ? request_by_key(ssh, &login)
+                          : method == BY_PASSWORD ? request_by_password(ssh, &login)
+                                                  : request_by_answers(ssh, &login);
+        const verdict_t verdict = sent ? await_verdict(ssh, &login, method, open) : FAILED;
+        if (verdict == ACCEPTED || verdict == FAILED)
+            return verdict == ACCEPTED;
 
-    for (;;) {
-        if (!read_packet(ssh, &payload, &len))
-            return false;
-        in_t i = { payload + 1, payload + len, false };
-        const uint8_t *text;
-        size_t text_len;
-
-        switch (payload[0]) {
-        case MSG_USERAUTH_SUCCESS:
-            return true;
-        case MSG_DISCONNECT:
-            return disconnected(ssh, payload, len);
-        case MSG_USERAUTH_BANNER:
-        case MSG_IGNORE:
-        case MSG_DEBUG:
-            continue;
-        case MSG_USERAUTH_FAILURE:
-            get_string(&i, &text, &text_len);
-            if (!interactive && !i.bad &&
-                list_has(text, text_len, "keyboard-interactive")) {
-                /* Manche Server fragen das Passwort nur auf diesem Weg ab. */
-                interactive = true;
-                m = begin(ssh, MSG_USERAUTH_REQUEST);
-                put_text(&m, user);
-                put_text(&m, "ssh-connection");
-                put_text(&m, "keyboard-interactive");
-                put_text(&m, "");
-                put_text(&m, "");
-                if (!send_message(ssh, &m))
-                    return false;
-                continue;
-            }
-            if (!i.bad && !list_has(text, text_len, "password") &&
-                !list_has(text, text_len, "keyboard-interactive"))
-                return fail(ssh, "Der Server erlaubt keine Anmeldung mit Passwort "
-                                 "(nur mit Schlüsseldatei)");
-            return fail(ssh, "Anmeldung abgelehnt - Benutzername oder Passwort falsch");
-        case MSG_USERAUTH_INFO_REQUEST: {
-            if (!interactive)           /* Nummer 60 heißt hier: Passwort abgelaufen */
-                return fail(ssh, "Der Server verlangt ein neues Passwort - bitte "
-                                 "zuerst dort ändern");
-            get_string(&i, &text, &text_len);       /* Name */
-            get_string(&i, &text, &text_len);       /* Anweisung */
-            get_string(&i, &text, &text_len);       /* Sprache */
-            uint32_t prompts = get_u32(&i);
-            if (i.bad || prompts > 8)
-                return fail(ssh, "Unverständliche Rückfrage des Servers");
-            /* Jede Frage (üblich ist genau eine: "Password:") bekommt das Passwort. */
-            m = begin(ssh, MSG_USERAUTH_INFO_RESPONSE);
-            put_u32(&m, prompts);
-            for (uint32_t n = 0; n < prompts; n++)
-                put_text(&m, password);
-            sent = send_message(ssh, &m);
-            memset(ssh->out, 0, PAYLOAD_MAX);
-            if (!sent)
-                return false;
-            continue;
-        }
-        default:
-            return fail(ssh, "Unerwartete Antwort bei der Anmeldung (Nachricht %u)",
-                        payload[0]);
+        const bool can_ask = open[BY_ANSWERS] || open[BY_PASSWORD];
+        const method_t by_asking = open[BY_ANSWERS] ? BY_ANSWERS : BY_PASSWORD;
+        if (verdict == MORE) {
+            key_done |= method == BY_KEY;
+            login.password = method == BY_KEY ? login.password : "";
+            login.more = true;
+            login.asked = false;
+            if (open[BY_KEY] && options->key && !key_done)
+                method = BY_KEY;
+            else if (can_ask)
+                method = by_asking;
+            else
+                return fail(ssh, open[BY_KEY] ? "Der Server verlangt zusätzlich eine Schlüsseldatei"
+                                              : "Der Server verlangt zur Anmeldung noch etwas, das "
+                                                "HelloOS nicht kann");
+        } else if (method == BY_KEY) {
+            if (open[BY_KEY] || !can_ask)
+                return fail(ssh, open[BY_KEY] ? "Der Server kennt diesen Schlüssel nicht - oder den "
+                                                "Benutzer %s nicht"
+                                              : "Der Server erlaubt keine Anmeldung mit Schlüsseldatei",
+                            options->user);
+            method = by_asking;         /* ohne Schlüssel, oder er ist erst danach dran */
+        } else if (login.asked) {
+            return fail(ssh, "Der Server hat das nicht angenommen - Passwort oder Code falsch");
+        } else if (method == BY_PASSWORD && open[BY_ANSWERS]) {
+            method = BY_ANSWERS;        /* manche Server fragen nur auf diesem Weg */
+        } else if (method == BY_ANSWERS && login.more && open[BY_PASSWORD]) {
+            method = BY_PASSWORD;       /* er hatte gar keine Fragen */
+        } else {
+            return fail(ssh, can_ask ? "Anmeldung abgelehnt - Benutzername oder Passwort falsch"
+                                     : "Der Server erlaubt keine Anmeldung mit Passwort (nur mit "
+                                       "Schlüsseldatei)");
         }
     }
+    return fail(ssh, "Der Server ist mit keiner Anmeldung zufrieden");
 }
 
 /* --- Öffentliche Schnittstelle ----------------------------------------------------------------- */
@@ -1170,7 +1301,7 @@ ssh_t *ssh_connect(const ssh_options_t *options, char *error, size_t error_size)
         return NULL;
     }
     ssh->trust = options->trust;
-    ssh->trust_ctx = options->trust_ctx;
+    ssh->ctx = options->ctx;
     ksnprintf(ssh->server, sizeof(ssh->server), "%s:%u", options->host, port);
 
     char line[sizeof(CLIENT_VERSION) + 2];
@@ -1185,7 +1316,7 @@ ssh_t *ssh_connect(const ssh_options_t *options, char *error, size_t error_size)
         fail(ssh, "Die Verbindung zum Server ist abgebrochen");
     else
         ok = read_version(ssh) && key_exchange(ssh, NULL, 0) &&
-             authenticate(ssh, options->user, options->password, options->key);
+             authenticate(ssh, options);
 
     if (!ok) {
         strlcpy(error, ssh_error(ssh), error_size);

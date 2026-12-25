@@ -1,7 +1,8 @@
 /*
- * Hashfunktionen SHA-256 und SHA-512 (FIPS 180-4), dazu HMAC und HKDF.
+ * Hashfunktionen SHA-256 und SHA-512 (FIPS 180-4), dazu HMAC und HKDF. Das
+ * alte SHA-1 gibt es nur noch für Schlüsseldateien von PuTTY.
  *
- * Die Tabellen sind die Nachkommastellen der Kubik- bzw. Quadratwurzeln der
+ * Die Tabellen von SHA-2 sind die Nachkommastellen der Kubik- bzw. Quadratwurzeln der
  * ersten Primzahlen - so schreibt es der Standard vor.
  */
 #include "crypto.h"
@@ -285,7 +286,97 @@ void hash_compute(hash_alg_t alg, const void *data, size_t len, uint8_t *out)
     }
 }
 
+/* --- SHA-1 -------------------------------------------------------------------------- */
+
+static void sha1_block(sha1_t *ctx, const uint8_t *p)
+{
+    static const uint32_t k[4] = { 0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6 };
+    uint32_t w[80];
+    for (int i = 0; i < 16; i++, p += 4)
+        w[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+    for (int i = 16; i < 80; i++)
+        w[i] = rotr32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 31);
+
+    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
+    uint32_t e = ctx->state[4];
+    for (int i = 0; i < 80; i++) {
+        const uint32_t f = i < 20 ? (b & c) | (~b & d)
+                           : i >= 40 && i < 60 ? (b & c) | (b & d) | (c & d) : b ^ c ^ d;
+        const uint32_t t = rotr32(a, 27) + f + e + k[i / 20] + w[i];
+        e = d;
+        d = c;
+        c = rotr32(b, 2);
+        b = a;
+        a = t;
+    }
+    ctx->state[0] += a;
+    ctx->state[1] += b;
+    ctx->state[2] += c;
+    ctx->state[3] += d;
+    ctx->state[4] += e;
+}
+
+void sha1_init(sha1_t *ctx)
+{
+    static const uint32_t start[5] = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0 };
+    memcpy(ctx->state, start, sizeof(start));
+    ctx->length = 0;
+    ctx->used = 0;
+}
+
+void sha1_update(sha1_t *ctx, const void *data, size_t len)
+{
+    const uint8_t *p = data;
+    ctx->length += len;
+    for (; len > 0; len--) {
+        ctx->buffer[ctx->used++] = *p++;
+        if (ctx->used == 64) {
+            sha1_block(ctx, ctx->buffer);
+            ctx->used = 0;
+        }
+    }
+}
+
+void sha1_final(sha1_t *ctx, uint8_t out[20])
+{
+    const uint64_t bits = ctx->length * 8;
+    const uint8_t one = 0x80, zero = 0;
+    sha1_update(ctx, &one, 1);
+    while (ctx->used != 56)
+        sha1_update(ctx, &zero, 1);
+    for (int i = 0; i < 8; i++)
+        ctx->buffer[56 + i] = (uint8_t)(bits >> (56 - 8 * i));
+    sha1_block(ctx, ctx->buffer);
+    for (int i = 0; i < 20; i++)
+        out[i] = (uint8_t)(ctx->state[i / 4] >> (24 - 8 * (i % 4)));
+}
+
 /* --- HMAC und HKDF ---------------------------------------------------------------- */
+
+void hmac_sha1(const uint8_t *key, size_t key_len, const void *data, size_t len, uint8_t out[20])
+{
+    uint8_t block[64] = { 0 }, inner[20];
+    sha1_t ctx;
+    sha1_init(&ctx);
+    if (key_len > 64) {
+        sha1_update(&ctx, key, key_len);
+        sha1_final(&ctx, block);
+        sha1_init(&ctx);
+    } else {
+        memcpy(block, key, key_len);
+    }
+    for (int i = 0; i < 64; i++)
+        block[i] ^= 0x36;
+    sha1_update(&ctx, block, 64);
+    sha1_update(&ctx, data, len);
+    sha1_final(&ctx, inner);
+    for (int i = 0; i < 64; i++)
+        block[i] ^= 0x36 ^ 0x5C;
+    sha1_init(&ctx);
+    sha1_update(&ctx, block, 64);
+    sha1_update(&ctx, inner, 20);
+    sha1_final(&ctx, out);
+}
 
 void hmac_sha256(const uint8_t *key, size_t key_len, const void *data,
                  size_t len, uint8_t out[32])

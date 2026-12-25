@@ -179,7 +179,7 @@ check: | $(BUILD)
 	cc -O1 -g -fsanitize=address,undefined -Wall -Wextra -Wno-builtin-declaration-mismatch \
 	    -Wno-format -include tests/host_cpu.h -o $(BUILD)/sshkey_test tests/sshkey_test.c \
 	    kernel/sshkey.c kernel/crypto_hash.c kernel/crypto_aes.c kernel/crypto_bcrypt.c \
-	    kernel/crypto_curve.c kernel/crypto_pk.c kernel/string.c
+	    kernel/crypto_argon2.c kernel/crypto_curve.c kernel/crypto_pk.c kernel/string.c
 	$(PYTHON) tests/sshkey_test.py $(BUILD)/sshkey_test
 	cc -O1 -g -fsanitize=address,undefined -Wall -Wextra -o $(BUILD)/hid_test \
 	    tests/hid_test.c kernel/hid.c

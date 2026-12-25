@@ -42,6 +42,7 @@
 #define HEADER_Y     46
 #define LIST_Y       68
 #define ROW_H        18
+#define ASK_COLUMNS  45                 /* so viel bleibt neben einer Frage für die Antwort */
 #define BUTTON_H     28
 #define STATUS_Y     (HEIGHT - 44)
 #define BUTTON_Y     (STATUS_Y - 10 - BUTTON_H)
@@ -86,6 +87,7 @@ typedef enum {
     PROMPT_CONFIRM,                     /* Eigenes löschen? */
     PROMPT_NAME,                        /* Name für einen neuen Ordner */
     PROMPT_KEY, PROMPT_KEY_AGAIN,       /* Passwort für einen neuen Schlüssel, zweimal */
+    PROMPT_ASK,                         /* der Helfer wartet auf eine Antwort für den Server */
 } prompt_t;
 
 typedef enum { ANSWER_NONE, ANSWER_YES, ANSWER_NO, ANSWER_SKIP } answer_t;
@@ -138,8 +140,11 @@ typedef struct {
     char prompt_yes[20];
     bool prompt_skip;                   /* auch "Überspringen" anbieten */
     answer_t answer;                    /* für den Helfer */
-    char input[64], first_input[64];
+    char input[128], first_input[128];
     size_t input_len;
+    bool input_secret;                  /* bei PROMPT_ASK: nur Sternchen zeigen */
+    char ask_text[960];                 /* die ganze Frage, wenn sie unten nicht hinpasst */
+    uint64_t asked_at;
 
     uint64_t last_click;
     int last_click_row, last_click_pane;
@@ -180,18 +185,50 @@ static bool watch(void *ctx, const tree_t *t)
 }
 
 /* Stellt die Frage aus prompt_line und wartet, bis sie beantwortet ist. */
-static answer_t wait_for_answer(app_t *app, const char *yes, bool skip)
+static answer_t wait_for(app_t *app, prompt_t prompt)
 {
-    strlcpy(app->prompt_yes, yes, sizeof(app->prompt_yes));
-    app->prompt_skip = skip;
     app->answer = ANSWER_NONE;
-    app->prompt = PROMPT_WAIT;
+    app->prompt = prompt;
     sound_play(SOUND_NOTIFY);
     while (app->answer == ANSWER_NONE && !app->closing)
         task_sleep(50);
     app->prompt = PROMPT_NONE;
     app->busy_since = time_ms();
     return app->answer == ANSWER_NONE ? ANSWER_NO : app->answer;
+}
+
+static answer_t wait_for_answer(app_t *app, const char *yes, bool skip)
+{
+    strlcpy(app->prompt_yes, yes, sizeof(app->prompt_yes));
+    app->prompt_skip = skip;
+    return wait_for(app, PROMPT_WAIT);
+}
+
+/* Der Server will zur Anmeldung noch etwas wissen, etwa einen Code vom Handy. */
+static bool ask(void *ctx, const char *about, const char *question, bool secret, char *answer,
+                size_t size)
+{
+    app_t *app = ctx;
+    const int columns = (WIDTH - 2 * MARGIN) / FONT_W;
+    bool fits = gfx_text_width(about) / FONT_W <= columns &&
+                gfx_text_width(question) / FONT_W <= columns - ASK_COLUMNS;
+    for (const char *p = about; *p; p++)
+        fits = fits && *p != '\n';
+    strlcpy(app->prompt_line[0], fits ? about : "Der Server fragt etwas - es steht rechts oben:",
+            sizeof(app->prompt_line[0]));
+    strlcpy(app->prompt_line[1], question, sizeof(app->prompt_line[1]));
+    ksnprintf(app->ask_text, sizeof(app->ask_text), "%s%s%s", fits ? "" : about,
+              fits ? "" : "\n\n", fits ? "" : question);
+    app->input_secret = secret;
+    app->asked_at = time_ms();
+    app->input_len = 0;
+    memset(app->input, 0, sizeof(app->input));
+    const bool given = wait_for(app, PROMPT_ASK) == ANSWER_YES;
+    if (given)
+        strlcpy(answer, app->input, size);
+    memset(app->input, 0, sizeof(app->input));
+    app->input_len = 0;
+    return given;
 }
 
 static bool trust(void *ctx, const char *server, const char *type,
@@ -334,7 +371,7 @@ static void worker(void *arg)
         ssh_options_t options = {
             .host = app->field[F_HOST], .port = (uint16_t)port,
             .user = app->field[F_USER], .password = app->field[F_PASSWORD], .key = key,
-            .trust = trust, .trust_ctx = app,
+            .trust = trust, .ask = ask, .ctx = app,
         };
         app->sftp = sftp_connect(&options, error, sizeof(error));
         sshkey_free(key);
@@ -890,7 +927,16 @@ static void draw_login(const app_t *app, surface_t *s)
         "Statt mit dem Passwort geht es auch mit einem", "Schlüssel: seine Datei links markieren oder",
         "hierher ziehen. Oder einen neuen anlegen:",
     };
-    char with_key[8][80];
+    char with_key[8][80], public_path[FS_PATH_MAX + 4];
+    if (app->prompt == PROMPT_ASK && *app->ask_text) {
+        const char *rest = app->ask_text;
+        for (int y = LIST_Y + 12; y + ROW_H <= LIST_Y + LIST_H; y += ROW_H) {
+            if (!gfx_wrap_line(&rest, (PANE_W - 24) / FONT_W, with_key[0], sizeof(with_key)))
+                break;
+            gfx_text(s, RIGHT_X + 12, y, with_key[0], C_TEXT, false);
+        }
+        return;
+    }
     const char *name = fs_base_name(app->key);
     char file[FS_NAME_MAX];
     fit(name, 34, file, sizeof(file));
@@ -900,8 +946,14 @@ static void draw_login(const app_t *app, surface_t *s)
     ksnprintf(with_key[3], 80, "Oben Server und Benutzer eintragen. Das letzte");
     ksnprintf(with_key[4], 80, "Feld ist für das Passwort des Schlüssels.");
     ksnprintf(with_key[5], 80, "%s", "");
-    ksnprintf(with_key[6], 80, "Der Server muss ihn kennen: Dort gehört hin, was");
-    ksnprintf(with_key[7], 80, "in %s.pub steht.", file);
+    ksnprintf(public_path, sizeof(public_path), "%s.pub", app->key);
+    if (fs_find(public_path)) {
+        ksnprintf(with_key[6], 80, "Der Server muss ihn kennen: Dort gehört hin, was");
+        ksnprintf(with_key[7], 80, "in %s.pub steht.", file);
+    } else {
+        ksnprintf(with_key[6], 80, "Der Server muss ihn kennen: Dort gehört sein");
+        ksnprintf(with_key[7], 80, "öffentlicher Teil hin.");
+    }
     for (int i = 0; i < 8; i++) {
         const bool marked = *app->key && i == 1;
         gfx_text(s, RIGHT_X + 12, LIST_Y + 12 + i * ROW_H, *app->key ? with_key[i] : with_password[i],
@@ -911,6 +963,28 @@ static void draw_login(const app_t *app, surface_t *s)
         if (key_button_shown(app, i))
             ui_button(s, key_rect(app, i), key_label[i], false);
     }
+}
+
+/* Eine Frage, dahinter das Eingetippte - von einem Geheimnis nur Sternchen */
+static void draw_input(const app_t *app, surface_t *s, int y, const char *question, bool secret)
+{
+    int end = gfx_text(s, MARGIN, y, question, C_TEXT, true) + FONT_W;
+    const int columns = (WIDTH - MARGIN - 29 * FONT_W - end) / FONT_W;
+    size_t from = 0;
+    int length = 0;
+    for (size_t i = 0; i < app->input_len; i++)
+        length += ((uint8_t)app->input[i] & 0xC0) != 0x80;
+    for (int skip = length - columns; skip > 0; skip--) {       /* zu lang: Man sieht das Ende */
+        for (from++; ((uint8_t)app->input[from] & 0xC0) == 0x80; from++)
+            ;
+        length--;
+    }
+    if (!secret)
+        end = gfx_text(s, end, y, app->input + from, C_TEXT, false);
+    for (int i = 0; secret && i < length; i++)
+        end = gfx_text(s, end, y, "*", C_TEXT, true);
+    gfx_fill(s, end + 1, y, 2, FONT_H, C_TEXT);
+    gfx_text(s, WIDTH - MARGIN - 27 * FONT_W, y, "Enter weiter  Esc abbrechen", C_MUTED, false);
 }
 
 static void draw(app_t *app)
@@ -926,7 +1000,7 @@ static void draw(app_t *app)
     /* Verbindungszeile */
     for (int i = 0; i < FIELDS; i++) {
         rect_t r = field_rect(i);
-        bool focused = app->focus == i && !app->connected;
+        bool focused = app->focus == i && !app->connected && app->prompt == PROMPT_NONE;
         gfx_fill(s, r.x, r.y, r.w, r.h, app->connected ? C_BAR : C_FIELD);
         gfx_frame(s, r.x, r.y, r.w, r.h, focused ? C_FOCUS : C_BORDER);
         if (app->field_len[i] == 0 && !focused) {
@@ -1015,16 +1089,14 @@ static void draw(app_t *app)
                  "Enter anlegen   Esc abbrechen", C_MUTED, false);
     } else if (app->prompt == PROMPT_KEY || app->prompt == PROMPT_KEY_AGAIN) {
         const char *ask = app->prompt == PROMPT_KEY
-                              ? "Passwort, das den neuen Schlüssel schützt (leer: keins): "
-                              : "Noch einmal dasselbe Passwort: ";
-        int end = gfx_text(s, MARGIN, STATUS_Y + 6, ask, C_TEXT, true);
-        for (size_t i = 0; i < app->input_len; i++) {
-            if (((uint8_t)app->input[i] & 0xC0) != 0x80 && end < WIDTH - MARGIN - 30 * FONT_W)
-                end = gfx_text(s, end, STATUS_Y + 6, "*", C_TEXT, true);
-        }
-        gfx_fill(s, end + 1, STATUS_Y + 6, 2, FONT_H, C_TEXT);
-        gfx_text(s, WIDTH - MARGIN - 27 * FONT_W, STATUS_Y + 6, "Enter weiter  Esc abbrechen", C_MUTED,
-                 false);
+                              ? "Passwort, das den neuen Schlüssel schützt (leer: keins):"
+                              : "Noch einmal dasselbe Passwort:";
+        draw_input(app, s, STATUS_Y + 6, ask, true);
+    } else if (app->prompt == PROMPT_ASK) {
+        fit(app->prompt_line[0], (WIDTH - 2 * MARGIN) / FONT_W, text, sizeof(text));
+        gfx_text(s, MARGIN, STATUS_Y - 2, text, C_TEXT, true);
+        fit(app->prompt_line[1], (WIDTH - 2 * MARGIN) / FONT_W - ASK_COLUMNS, text, sizeof(text));
+        draw_input(app, s, STATUS_Y + 16, text, app->input_secret);
     } else if (app->prompt != PROMPT_NONE) {
         int columns = (yes_rect(app).x - 2 * MARGIN) / FONT_W;
         fit(app->prompt_line[0], columns, text, sizeof(text));
@@ -1483,6 +1555,20 @@ static void key_pressed(app_t *app, int key, int mods)
     }
     if (app->prompt == PROMPT_KEY || app->prompt == PROMPT_KEY_AGAIN) {
         key_prompt_key(app, key, mods);
+        return;
+    }
+    if (app->prompt == PROMPT_ASK) {
+        if (app->answer != ANSWER_NONE)
+            return;                     /* der Helfer holt sie gerade ab */
+        if (key == '\n' && app->input_len == 0 && time_ms() - app->asked_at < 1000)
+            return;                     /* das galt noch der Frage davor */
+        if (key == '\n')
+            app->answer = ANSWER_YES;
+        else if (key == 27)
+            app->answer = ANSWER_NO;
+        else
+            textline_key(app->input, &app->input_len, sizeof(app->input), key, mods,
+                         app->input_secret ? LINE_SECRET : 0);
         return;
     }
     if (key == 27 && can_cancel(app))
